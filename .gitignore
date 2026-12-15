@@ -1,0 +1,14 @@
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Results of scenario runs
+p4sim-results/
+*.pcap
