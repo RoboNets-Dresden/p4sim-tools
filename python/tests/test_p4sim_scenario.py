@@ -152,6 +152,45 @@ class SchemaTest(TempFiles):
                     self.check(text)
 
 
+    def test_streams(self):
+        vxlan = ("streams:\n"
+                 "  - {from: h1, to: h2, rate: 10Mbps, pattern: poisson, size: 200,\n"
+                 "     headers: [ethernet, ipv4, {udp: {src_port: {random: [49152, 65535]}}},\n"
+                 "               {vxlan: {vni: 100}},\n"
+                 "               {ethernet: {src: \"02:00:00:00:00:01\", dst: \"02:00:00:00:00:02\"}},\n"
+                 "               {ipv4: {dst: 192.168.0.2, ttl: {list: [8, 16]}}},\n"
+                 "               {udp: {dst_port: 7}}]}\n"
+                 "  - {from: h1, interval: 1ms, packets: 5,\n"
+                 "     headers: [{ethernet: {dst: \"00:00:00:00:00:02\", type: 0x88b5}},\n"
+                 "               {custom: {fields: [{name: a, bits: 4, value: 0xf},\n"
+                 "                                  {name: b, bits: 4}]}}]}\n")
+        self.assertTrue(self.check(HELLO + vxlan))
+
+    def test_stream_mistakes(self):
+        def stream(text):
+            return HELLO + "streams: [" + text + "]\n"
+        cases = [
+            (stream("{from: h1, to: h2, headers: [ethernet]}"),
+             r"streams\[0\]: .* is not valid under any of the given schemas"),
+            (stream("{from: h1, to: h2, rate: 1Mbps, interval: 1ms, headers: [ethernet]}"),
+             r"streams\[0\]: .* is valid under each of"),
+            (stream("{from: h1, to: h2, interval: 1ms, headers: [ipv4]}"),
+             r"streams\[0\].headers\[0\]: 'ipv4' is not valid under any of"),
+            (stream("{from: h1, to: h2, interval: 1ms, headers: [ethernet, vlan]}"),
+             r"streams\[0\].headers\[1\]: 'vlan' is not valid under any of"),
+            (stream("{from: h1, to: h2, interval: 1ms, headers: [ethernet, {ipv4: {tll: 8}}]}"),
+             r"streams\[0\].headers\[1\].ipv4: .*\('tll' was unexpected\)"),
+            (stream("{from: h1, to: h2, interval: 1ms, size: 2000, headers: [ethernet]}"),
+             r"streams\[0\].size: 2000 is greater than the maximum of 1514"),
+            (stream("{from: h1, to: h2, interval: 1ms, pattern: burst, headers: [ethernet]}"),
+             r"streams\[0\].pattern: 'burst' is not one of"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
+
 class FindNs3Test(TempFiles):
     def test_given_folder(self):
         self.write("ns3", "")
