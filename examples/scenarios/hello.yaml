@@ -1,0 +1,43 @@
+# Hello, P4 as a scenario: the network of P4sim's example p4-hello, without C++.
+#
+#   h1 ── port 0 ┐
+#   h2 ── port 1 ┼── s1 (hello.p4: forwards a frame by its destination MAC address)
+#   h3 ── port 2 ┘
+#
+# Each host sends three UDP echo requests to each other host.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/hello.yaml
+
+version: 0
+name: hello
+stop: 3s
+
+switches:
+  - name: s1
+    program: p4sim:examples/p4src/hello/hello.json
+    flow_table: p4sim:examples/p4src/hello/flowtable.txt
+
+# Host i has the address 10.0.0.<i>/24 and the MAC address 00:00:00:00:00:0<i>
+# (the default), as the flow table expects
+hosts: [h1, h2, h3]
+
+link_defaults: {rate: 1Gbps, delay: 10us}
+links:
+  - {from: h1, to: s1}
+  - {from: h2, to: s1}
+  - {from: h3, to: s1}
+
+applications:
+  - {type: udp-echo-server, host: h1, port: 9}
+  - {type: udp-echo-server, host: h2, port: 9}
+  - {type: udp-echo-server, host: h3, port: 9}
+  - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 3, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h1, to: h3, port: 9, packets: 3, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h2, to: h1, port: 9, packets: 3, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h2, to: h3, port: 9, packets: 3, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h3, to: h1, port: 9, packets: 3, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h3, to: h2, port: 9, packets: 3, interval: 100ms, start: 1s}
+
+output:
+  pcap: [h1]

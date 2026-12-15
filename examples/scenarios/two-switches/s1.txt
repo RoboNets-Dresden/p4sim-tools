@@ -1,0 +1,5 @@
+# destination MAC address => port (0: h1, 1: h2, 2: s2)
+table_add dmac forward 00:00:00:00:00:01 => 0
+table_add dmac forward 00:00:00:00:00:02 => 1
+table_add dmac forward 00:00:00:00:00:03 => 2
+table_add dmac forward 00:00:00:00:00:04 => 2

@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/RoboNets-Dresden/p4sim-tools/schema/scenario-v0.schema.json",
+  "title": "P4sim scenario, version 0",
+  "description": "A P4sim experiment: switches, hosts, links, applications and results (doc/scenario.md). The runner p4sim-scenario checks more than this schema: names that links and applications use, ports, addresses, and the attributes of the switches.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "stop", "switches", "hosts", "links"],
+  "properties": {
+    "version": {"const": 0, "description": "The version of the scenario format: 0"},
+    "name": {"$ref": "#/$defs/name", "description": "The name of the scenario (default: scenario)"},
+    "description": {"type": "string"},
+    "seed": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "The seed of ns-3's random numbers (default: 1)"},
+    "run": {"type": "integer", "minimum": 0, "description": "The run of ns-3's random numbers (default: 1)"},
+    "stop": {"$ref": "#/$defs/time", "description": "When the simulation stops"},
+    "static_arp": {"type": "boolean", "description": "Each host knows the MAC addresses of the hosts in its network and of its gateway (default: true)"},
+    "requires": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "p4sim": {"type": "string", "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}(\\.[0-9]{1,4})?$", "description": "The oldest P4sim version that runs the scenario"}
+      }
+    },
+    "link_defaults": {"$ref": "#/$defs/linkSettings"},
+    "switches": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/switch"}},
+    "hosts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/host"}},
+    "links": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/link"}},
+    "applications": {"type": "array", "items": {"$ref": "#/$defs/application"}},
+    "parallel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threads": {"type": "integer", "minimum": 0, "maximum": 1024, "description": "Threads of Unison's multithreaded simulator; 0 for none (default)"},
+        "lookahead": {"$ref": "#/$defs/time", "description": "A link with a shorter delay keeps its two ends in one system (default: 0s)"}
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dir": {"type": "string", "minLength": 1, "description": "The folder of the results (default: p4sim-results/<name>)"},
+        "pcap": {
+          "description": "A pcap file of each host, or of these hosts (default: none)",
+          "oneOf": [
+            {"type": "boolean"},
+            {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/name"}}
+          ]
+        },
+        "flows": {"type": "boolean", "description": "flows.csv: loss and delay of each flow (default: true; false with parallel.threads)"},
+        "queues": {"type": "boolean", "description": "queues.csv: each packet in the queues of the switches (default: false)"}
+      }
+    }
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+    "time": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(s|ms|us|ns)$"},
+    "rate": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(bps|kbps|Kbps|Mbps|Gbps)$"},
+    "mac": {"type": "string", "pattern": "^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$"},
+    "ipv4": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+    "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+    "appPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "linkSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rate": {"$ref": "#/$defs/rate"},
+        "delay": {"$ref": "#/$defs/time"},
+        "framing": {"enum": ["none", "ethernet"]}
+      }
+    },
+    "switch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "program"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "arch": {"enum": ["v1model", "psa", "pna"], "description": "default: v1model"},
+        "program": {"type": "string", "minLength": 1, "description": "The compiled P4 program (BMv2 JSON)"},
+        "flow_table": {"type": "string", "minLength": 1, "description": "Its flow table (simple_switch_CLI commands)"},
+        "attributes": {
+          "type": "object",
+          "description": "More attributes of ns3::P4SwitchNetDevice",
+          "additionalProperties": {"type": ["string", "number", "boolean"]}
+        }
+      }
+    },
+    "host": {
+      "oneOf": [
+        {"$ref": "#/$defs/name"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"$ref": "#/$defs/name"},
+            "ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$", "description": "Its address and prefix length (default: 10.0.0.<i>/24 for the i-th host)"},
+            "mac": {"$ref": "#/$defs/mac", "description": "default: 00:00:00:00:00:<i> for the i-th host"},
+            "gateway": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ip", "mac"],
+              "properties": {"ip": {"$ref": "#/$defs/ipv4"}, "mac": {"$ref": "#/$defs/mac"}}
+            }
+          }
+        }
+      ]
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": {"$ref": "#/$defs/name"},
+        "to": {"$ref": "#/$defs/name"},
+        "from_port": {"$ref": "#/$defs/port"},
+        "to_port": {"$ref": "#/$defs/port"},
+        "rate": {"$ref": "#/$defs/rate"},
+        "delay": {"$ref": "#/$defs/time"},
+        "framing": {"enum": ["none", "ethernet"]}
+      }
+    },
+    "application": {
+      "type": "object",
+      "required": ["type", "host", "port"],
+      "properties": {
+        "type": {"enum": ["udp-echo-server", "udp-echo-client", "udp-server", "udp-client", "packet-sink", "onoff", "bulk-send"]},
+        "host": {"$ref": "#/$defs/name"},
+        "to": {"$ref": "#/$defs/name"},
+        "port": {"$ref": "#/$defs/appPort"},
+        "protocol": {"enum": ["udp", "tcp"]},
+        "start": {"$ref": "#/$defs/time"},
+        "stop": {"$ref": "#/$defs/time"},
+        "packets": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "interval": {"$ref": "#/$defs/time"},
+        "size": {"type": "integer", "minimum": 0},
+        "rate": {"$ref": "#/$defs/rate"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "on_time": {"$ref": "#/$defs/time"},
+        "off_time": {"$ref": "#/$defs/time"}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "udp-echo-server"}}},
+         "then": {"propertyNames": {"enum": ["type", "host", "port", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "udp-echo-client"}}},
+         "then": {"required": ["to"], "propertyNames": {"enum": ["type", "host", "to", "port", "packets", "interval", "size", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "udp-server"}}},
+         "then": {"propertyNames": {"enum": ["type", "host", "port", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "udp-client"}}},
+         "then": {"required": ["to"], "propertyNames": {"enum": ["type", "host", "to", "port", "packets", "interval", "size", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "packet-sink"}}},
+         "then": {"propertyNames": {"enum": ["type", "host", "port", "protocol", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "onoff"}}},
+         "then": {"required": ["to", "rate"], "propertyNames": {"enum": ["type", "host", "to", "port", "protocol", "rate", "size", "bytes", "on_time", "off_time", "start", "stop"]}}},
+        {"if": {"properties": {"type": {"const": "bulk-send"}}},
+         "then": {"required": ["to"], "propertyNames": {"enum": ["type", "host", "to", "port", "size", "bytes", "start", "stop"]}}}
+      ]
+    }
+  }
+}

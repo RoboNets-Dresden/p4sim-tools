@@ -1,0 +1,53 @@
+# Loss and delay at a bottleneck: two switches with a 10 Mbps link between them.
+#
+#   h1 ── port 0 ┐                              ┌ port 1 ── h3
+#                 s1 port 2 ── 10 Mbps ── port 0 s2
+#   h2 ── port 1 ┘                              └ port 2 ── h4
+#
+# h1 sends 8 Mbps of UDP to h3 from 1 s to 3 s; h2 adds 4 Mbps to h4 from about
+# 1.5 s to 2.5 s. The output queue of s1 to s2 fills and drops packets of both
+# flows: flows.csv shows the loss and delay of each flow, queues.csv each packet
+# in the queues of the switches.
+#
+# h2 starts 0.5 ms after h1's packets, so that no two packets reach s1 at the
+# same time: which of two such packets gets the last place in a full queue
+# depends on the order of simultaneous events, which a run with threads may
+# change.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/two-switches.yaml
+
+version: 0
+name: two-switches
+stop: 4s
+
+# Both switches run hello.p4 with their own flow table
+switches:
+  - name: s1
+    program: p4sim:examples/p4src/hello/hello.json
+    flow_table: two-switches/s1.txt
+  - name: s2
+    program: p4sim:examples/p4src/hello/hello.json
+    flow_table: two-switches/s2.txt
+
+hosts: [h1, h2, h3, h4]
+
+link_defaults: {rate: 1Gbps, delay: 10us}
+links:
+  - {from: h1, to: s1}
+  - {from: h2, to: s1}
+  - {from: s1, to: s2, rate: 10Mbps, delay: 1ms}
+  - {from: h3, to: s2}
+  - {from: h4, to: s2}
+
+applications:
+  - {type: udp-server, host: h3, port: 5000}
+  - {type: udp-client, host: h1, to: h3, port: 5000, packets: 2000, interval: 1ms, size: 1000,
+     start: 1s}
+  - {type: packet-sink, host: h4, port: 6000, protocol: udp}
+  - {type: onoff, host: h2, to: h4, port: 6000, protocol: udp, rate: 4Mbps, size: 1000,
+     start: 1.5005s, stop: 2.5s}
+
+output:
+  flows: true
+  queues: true
