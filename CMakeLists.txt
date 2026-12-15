@@ -1,6 +1,16 @@
 # p4sim-tools: tools for P4sim experiments (README.md). An ns-3 module that sits
 # next to P4sim in contrib/ and builds with the same ns-3 releases.
 
+# The ns-3 release, as P4sim finds it (39 for ns-3.39, 99 for a development
+# tree): for run.json and the ns-3 API of the tests. P4sim's own definition
+# holds only in its folder.
+if(NS3_VER MATCHES "^3\\.([0-9]+)")
+  set(P4SIM_TOOLS_NS3_MINOR ${CMAKE_MATCH_1})
+else()
+  set(P4SIM_TOOLS_NS3_MINOR 99)
+endif()
+add_compile_definitions(P4SIM_TOOLS_NS3_MINOR=${P4SIM_TOOLS_NS3_MINOR})
+
 # The runner reads scenarios as JSON with JsonCpp, which P4sim needs as well
 include(FindPkgConfig)
 pkg_check_modules(P4SIM_TOOLS_JSONCPP REQUIRED jsoncpp)

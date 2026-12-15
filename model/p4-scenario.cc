@@ -1786,8 +1786,9 @@ P4Scenario::WriteResults()
     Json::Value run(Json::objectValue);
     run["scenario"] = m_name;
     run["p4sim"] = GetP4simVersion();
-#ifdef P4SIM_NS3_MINOR
-    run["ns3"] = P4SIM_NS3_MINOR == 99 ? "development" : "3." + std::to_string(P4SIM_NS3_MINOR);
+#ifdef P4SIM_TOOLS_NS3_MINOR
+    run["ns3"] =
+        P4SIM_TOOLS_NS3_MINOR == 99 ? "development" : "3." + std::to_string(P4SIM_TOOLS_NS3_MINOR);
 #endif
     run["seed"] = m_seed;
     run["run"] = Json::UInt64(m_run);

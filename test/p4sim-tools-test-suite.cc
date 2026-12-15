@@ -12,13 +12,14 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 
 using namespace ns3;
 
 // TestCase::Duration::QUICK from ns-3.42 on
-#if P4SIM_NS3_MINOR >= 42
+#if P4SIM_TOOLS_NS3_MINOR >= 42
 #define P4SIM_TOOLS_QUICK TestCase::Duration::QUICK
 #else
 #define P4SIM_TOOLS_QUICK TestCase::QUICK
@@ -428,6 +429,15 @@ class P4ScenarioHelloTestCase : public TestCase
                                   true,
                                   file << " is written");
         }
+        // run.json names the ns-3 release
+        std::ifstream runFile(dir + "/run.json");
+        std::string run{std::istreambuf_iterator<char>(runFile), std::istreambuf_iterator<char>()};
+        std::string ns3 = P4SIM_TOOLS_NS3_MINOR == 99
+                              ? "development"
+                              : "3." + std::to_string(P4SIM_TOOLS_NS3_MINOR);
+        NS_TEST_EXPECT_MSG_NE(run.find("\"ns3\" : \"" + ns3 + "\""),
+                              std::string::npos,
+                              "run.json: " << run);
         auto apps = ReadCsv(dir + "/apps.csv");
         NS_TEST_ASSERT_MSG_EQ(apps.size(), 10, "apps.csv: a header and nine applications");
         NS_TEST_EXPECT_MSG_EQ(apps[1][Column(apps, "rx_packets")], "6", "server h1");
