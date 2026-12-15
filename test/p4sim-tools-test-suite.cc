@@ -7,11 +7,14 @@
  */
 
 #include "ns3/p4-scenario.h"
+#include "ns3/packet.h"
+#include "ns3/random-variable-stream.h"
 #include "ns3/test.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <json/json.h>
 #include <map>
@@ -84,6 +87,18 @@ Column(const std::vector<std::vector<std::string>>& rows, const std::string& nam
     auto it = std::find(header.begin(), header.end(), name);
     NS_ABORT_MSG_IF(it == header.end(), "test: no column " << name);
     return it - header.begin();
+}
+
+/// \return \p bytes as hex digits
+std::string
+Hex(const std::vector<uint8_t>& bytes)
+{
+    std::ostringstream hex;
+    for (uint8_t byte : bytes)
+    {
+        hex << std::hex << std::setw(2) << std::setfill('0') << int(byte);
+    }
+    return hex.str();
 }
 
 } // namespace
@@ -348,6 +363,68 @@ class P4ScenarioMistakesTestCase : public TestCase
         Expect(R"({"version": 0, "stop": "1s", "static_arp": false,
                    "topology": {"type": "star", "hosts": 2}})",
                "static_arp: routing needs static_arp: true");
+
+        // Streams
+        auto stream = [&m](const std::string& json) {
+            return Replace(m, R"("hosts")", R"("streams": [)" + json + R"(], "hosts")");
+        };
+        const std::string udp9 = R"(["ethernet", "ipv4", {"udp": {"dst_port": 9}}])";
+        auto headers = [&stream](const std::string& json) {
+            return stream(R"({"from": "h1", "to": "h2", "interval": "1ms", "headers": )" + json +
+                          "}");
+        };
+        Expect(stream(R"({"from": "h3", "to": "h2", "interval": "1ms", "headers": ["ethernet"]})"),
+               "streams[0].from: no host named \"h3\"");
+        Expect(stream(R"({"from": "h1", "interval": "1ms", "headers": ["ethernet"]})"),
+               "streams[0].headers[0].ethernet.dst: give it, or the host the stream goes to (to)");
+        Expect(stream(R"({"from": "h1", "to": "h2", "headers": ["ethernet"]})"),
+               "streams[0]: give rate or interval, one of them");
+        Expect(stream(R"({"from": "h1", "to": "h2", "rate": "1Mbps", "interval": "1ms",
+                          "headers": ["ethernet"]})"),
+               "streams[0]: give rate or interval, one of them");
+        Expect(stream(R"({"from": "h1", "to": "h2", "interval": "1ms", "pattern": "burst",
+                          "headers": ["ethernet"]})"),
+               "streams[0].pattern: expected constant or poisson, got \"burst\"");
+        Expect(stream(R"({"name": "a", "from": "h1", "to": "h2", "interval": "1ms",
+                          "headers": ["ethernet"]}, {"name": "a", "from": "h2", "to": "h1",
+                          "interval": "1ms", "headers": ["ethernet"]})"),
+               "streams[1].name: another stream has the name \"a\"");
+        Expect(stream(R"({"from": "h1", "to": "h2", "interval": "1ms", "size": 61,
+                          "headers": )" +
+                      udp9 + "}"),
+               "streams[0].size: must be 62 or more: the headers and the trailer of 20 bytes");
+        Expect(headers(R"(["ipv4"])"),
+               "streams[0].headers[0]: expected ethernet: the first header is the outer");
+        Expect(headers(R"(["ethernet", "ipv6"])"),
+               "streams[0].headers[1]: unknown header \"ipv6\"");
+        Expect(headers(R"(["ethernet", {"ipv4": {"tll": 8}}])"),
+               "streams[0].headers[1].ipv4: unknown key \"tll\"");
+        Expect(headers(R"([{"ethernet": {"src": "00:00:00:00:00:09"}}])"),
+               "streams[0].headers[0].ethernet.src: the device of the host sends its own MAC");
+        Expect(headers(R"([{"ethernet": {"dst": {"list": ["00:00:00:00:00:02"]}}}])"),
+               "streams[0].headers[0].ethernet.dst: the device of the host writes the outer");
+        Expect(headers(R"(["ethernet", "vlan"])"),
+               "streams[0].headers[1].vlan: missing field \"vid\"");
+        Expect(headers(R"(["ethernet", {"vlan": {"vid": 5000}}])"),
+               "streams[0].headers[1].vlan.vid: 5000 does not fit in 12 bits");
+        Expect(headers(R"(["ethernet", "ipv4", "udp"])"),
+               "streams[0].headers[2].udp: missing field \"dst_port\"");
+        Expect(headers(R"(["ethernet", {"custom": {"fields": [{"name": "a", "bits": 8}]}}])"),
+               "streams[0].headers[0].ethernet: give type, the EtherType of the next header "
+               "(custom)");
+        Expect(
+            headers(R"([{"ethernet": {"type": "0x88b5"}},
+                           {"custom": {"fields": [{"name": "a", "bits": 12}]}}])"),
+            "streams[0].headers[1].custom: its fields have 12 bits, not a whole number of bytes");
+        Expect(headers(R"(["ethernet", {"ipv4": {"ttl": {"increment": [9, 8]}}}])"),
+               "streams[0].headers[1].ipv4.ttl.increment: the last value is below the first");
+        Expect(headers(R"(["ethernet", {"ipv4": {"ttl": {"step": 1}}}])"),
+               "streams[0].headers[1].ipv4.ttl: expected a value, or one of {increment");
+        Expect(headers(R"(["ethernet", {"ipv4": {"dst": "10.0.0.256"}}])"),
+               "streams[0].headers[1].ipv4.dst: \"10.0.0.256\" is not an IPv4 address");
+        Expect(headers(R"(["ethernet", {"ipv4": {"ttl": -1}}])"),
+               "streams[0].headers[1].ipv4.ttl: expected a whole number, a MAC or IPv4 address, "
+               "or hex digits such as \"0x88b5\", got a number below 0 or with a fraction");
     }
 };
 
@@ -1089,6 +1166,335 @@ class P4ScenarioPathsTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * The frames of streams, byte by byte
+ */
+class P4StreamFramesTestCase : public TestCase
+{
+  public:
+    P4StreamFramesTestCase()
+        : TestCase("Streams: the bytes of their frames, field by field")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        std::string json = Replace(MINIMAL, R"("hosts")", R"("streams": [
+          {"name": "vx", "from": "h1", "to": "h2", "interval": "1ms", "size": 128,
+           "headers": ["ethernet", "ipv4", {"udp": {"src_port": {"increment": [1000, 1001]}}},
+                       {"vxlan": {"vni": 100}},
+                       {"ethernet": {"src": "02:00:00:00:00:0a", "dst": "02:00:00:00:00:0b"}},
+                       {"ipv4": {"src": "192.168.0.1", "dst": "192.168.0.2", "ttl": 8}},
+                       {"udp": {"src_port": 5000, "dst_port": 6000}}]},
+          {"name": "tagged", "from": "h2", "to": "h1", "interval": "1ms",
+           "headers": ["ethernet", {"vlan": {"vid": 10, "pcp": 5, "type": "0x88b5"}},
+                       {"custom": {"fields": [
+                         {"name": "a", "bits": 4, "value": 3},
+                         {"name": "b", "bits": 12, "value": {"list": [1, 2]}},
+                         {"name": "c", "bits": 16, "value": {"random": [7, 7]}}]}}]}],
+          "hosts")");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        const auto& streams = scenario.GetStreams();
+        NS_TEST_ASSERT_MSG_EQ(streams.size(), 2, "two streams");
+
+        // Outer IPv4, UDP, VXLAN, inner Ethernet, IPv4 and UDP, padding, trailer
+        // (expected bytes computed apart from the generator)
+        const P4TrafficTemplate& vx = streams[0].frames;
+        NS_TEST_EXPECT_MSG_EQ(vx.destination,
+                              Mac48Address("00:00:00:00:00:02"),
+                              "vx: to h2 itself, in the network of h1");
+        NS_TEST_EXPECT_MSG_EQ(vx.etherType, 0x0800, "vx: IPv4");
+        NS_TEST_EXPECT_MSG_EQ(vx.frameSize, 128, "vx: size");
+        NS_TEST_EXPECT_MSG_EQ(
+            Hex(vx.Frame(0, 1000, nullptr)),
+            "4500007200000000401166790a0000010a00000203e812b5005e000008000000000064000200000000"
+            "0b02000000000a080045000040000000000811315ac0a80001c0a8000213881770002c000000000000"
+            "000000000000000000000000000000000000000000000000000003e850345354",
+            "vx: frame 0");
+        NS_TEST_EXPECT_MSG_EQ(
+            Hex(vx.Frame(1, 2000, nullptr)),
+            "4500007200010000401166780a0000010a00000203e912b5005e000008000000000064000200000000"
+            "0b02000000000a0800450000400001000008113159c0a80001c0a8000213881770002c000000000000"
+            "000000000000000000000000000000000000000100000000000007d050345354",
+            "vx: frame 1, with the next source port and identifications");
+
+        // A VLAN tag and a custom header of 4 + 12 + 16 bits; no padding
+        const P4TrafficTemplate& tagged = streams[1].frames;
+        Ptr<UniformRandomVariable> random = CreateObject<UniformRandomVariable>();
+        NS_TEST_EXPECT_MSG_EQ(tagged.etherType, 0x8100, "tagged: a VLAN tag follows");
+        NS_TEST_EXPECT_MSG_EQ(tagged.frameSize, 14 + 8 + 20, "tagged: headers and trailer");
+        NS_TEST_EXPECT_MSG_EQ(Hex(tagged.Frame(0, 5, random)),
+                              "a00a88b5300100070000000100000000000000000000000550345354",
+                              "tagged: frame 0");
+        NS_TEST_EXPECT_MSG_EQ(Hex(tagged.Frame(1, 6, random)),
+                              "a00a88b5300200070000000100000001000000000000000650345354",
+                              "tagged: frame 1, the next value of the list");
+
+        // The trailer, as a receiver reads it
+        std::vector<uint8_t> bytes = vx.Frame(7, 123456789, nullptr);
+        P4TrafficTemplate::Trailer trailer;
+        NS_TEST_EXPECT_MSG_EQ(
+            P4TrafficTemplate::ReadTrailer(Create<Packet>(bytes.data(), bytes.size()), &trailer),
+            true,
+            "a frame of a stream");
+        NS_TEST_EXPECT_MSG_EQ(trailer.stream, 0, "its stream");
+        NS_TEST_EXPECT_MSG_EQ(trailer.sequence, 7, "its number");
+        NS_TEST_EXPECT_MSG_EQ(trailer.sentNs, 123456789, "when it was sent");
+        bytes.back() ^= 1;
+        NS_TEST_EXPECT_MSG_EQ(
+            P4TrafficTemplate::ReadTrailer(Create<Packet>(bytes.data(), bytes.size()), &trailer),
+            false,
+            "another frame");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * Streams through a switch with hello.p4, which forwards any frame by MAC address
+ */
+class P4StreamSwitchTestCase : public TestCase
+{
+  public:
+    P4StreamSwitchTestCase()
+        : TestCase("Streams through a switch: a custom header, Poisson, results, no ICMP")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        std::string json = R"({"version": 0, "name": "l2", "stop": "3s",
+          "switches": [{"name": "s1", "program": "p4sim:examples/p4src/hello/hello.json",
+                        "flow_table": "p4sim:examples/p4src/hello/flowtable.txt"}],
+          "hosts": ["h1", "h2", "h3"],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"},
+                    {"from": "h3", "to": "s1"}],
+          "link_defaults": {"rate": "1Gbps", "delay": "10us"},
+          "streams": [
+            {"name": "tagged", "from": "h1", "to": "h2", "interval": "1ms", "packets": 100,
+             "start": "1s", "size": 100,
+             "headers": ["ethernet", {"vlan": {"vid": 10, "type": "0x88b5"}},
+                         {"custom": {"fields": [{"name": "kind", "bits": 8, "value": 1},
+                           {"name": "id", "bits": 24, "value": {"increment": [0, 1000]}}]}}]},
+            {"name": "poisson", "from": "h3", "to": "h1", "rate": "8Mbps", "size": 1000,
+             "pattern": "poisson", "start": "1s", "stop": "2s",
+             "headers": ["ethernet", "ipv4", {"udp": {"dst_port": 7}}]}]})";
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        std::string dir = CreateTempDirFilename("streams-l2");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        const auto& results = scenario.GetStreamResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), 2, "two streams");
+        const auto& tagged = results[0];
+        NS_TEST_EXPECT_MSG_EQ(tagged.txPackets, 100, "tagged: packets");
+        NS_TEST_EXPECT_MSG_EQ(tagged.rxPackets, 100, "tagged: all arrive");
+        NS_TEST_EXPECT_MSG_EQ(tagged.txBytes, 100 * 100, "tagged: bytes sent");
+        NS_TEST_EXPECT_MSG_EQ(tagged.rxBytes, 100 * 100, "tagged: bytes received");
+        NS_TEST_EXPECT_MSG_EQ(tagged.reordered, 0, "tagged: in order");
+        NS_TEST_EXPECT_MSG_EQ(tagged.delayMin, tagged.delayMax, "tagged: nothing in its way");
+        NS_TEST_EXPECT_MSG_GT(tagged.delayMin, 20000, "tagged: two links of 10 us");
+        NS_TEST_EXPECT_MSG_EQ(tagged.firstTx, 1000000000, "tagged: starts at 1 s");
+
+        // 8 Mbps of 1000-byte frames: 1000 a second on average
+        const auto& poisson = results[1];
+        NS_TEST_EXPECT_MSG_GT(poisson.txPackets, 900, "poisson: about 1000 frames");
+        NS_TEST_EXPECT_MSG_LT(poisson.txPackets, 1100, "poisson: about 1000 frames");
+        NS_TEST_EXPECT_MSG_EQ(poisson.rxPackets, poisson.txPackets, "poisson: all arrive");
+
+        auto streams = ReadCsv(dir + "/streams.csv");
+        NS_TEST_ASSERT_MSG_EQ(streams.size(), 3, "streams.csv: two streams");
+        NS_TEST_EXPECT_MSG_EQ(streams[1][Column(streams, "name")], "tagged", "streams.csv");
+        NS_TEST_EXPECT_MSG_EQ(streams[1][Column(streams, "rx_packets")], "100", "streams.csv");
+        NS_TEST_EXPECT_MSG_EQ(streams[2][Column(streams, "lost_packets")], "0", "streams.csv");
+        // h1 took the UDP of the frames of poisson: no ICMP, and no flows in flows.csv
+        NS_TEST_EXPECT_MSG_EQ(ReadCsv(dir + "/flows.csv").size(), 1, "flows.csv: no flows");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * VXLAN between the hosts of a leaf-spine network with ECMP
+ */
+class P4StreamVxlanTestCase : public TestCase
+{
+  public:
+    P4StreamVxlanTestCase()
+        : TestCase("VXLAN over leaf-spine: the outer source port spreads frames over the spines")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        bool queues = P4Scenario::HasQueueTraces();
+        std::string json = R"({"version": 0, "name": "vxlan", "stop": "2s",
+          "topology": {"type": "leaf-spine", "spines": 2, "leaves": 2, "hosts_per_leaf": 1},
+          "link_defaults": {"rate": "1Gbps", "delay": "10us"},
+          "streams": [{"name": "tenant", "from": "h1", "to": "h2", "interval": "100us",
+                       "packets": 1000, "start": "1s", "size": 200,
+                       "headers": ["ethernet", "ipv4",
+                                   {"udp": {"src_port": {"random": [49152, 65535]}}},
+                                   {"vxlan": {"vni": 7}},
+                                   {"ethernet": {"src": "02:00:00:00:00:01",
+                                                 "dst": "02:00:00:00:00:02"}},
+                                   {"ipv4": {"src": "192.168.0.1", "dst": "192.168.0.2"}},
+                                   {"udp": {"src_port": 1, "dst_port": 2}}]}],
+          "output": {"queues": QUEUES}})";
+        json = Replace(json, "QUEUES", queues ? "true" : "false");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        NS_TEST_EXPECT_MSG_EQ(scenario.GetStreams()[0].frames.destination,
+                              Mac48Address("00:00:00:01:00:03"),
+                              "to the gateway of h1, leaf1");
+        std::string dir = CreateTempDirFilename("streams-vxlan");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        const auto& result = scenario.GetStreamResults()[0];
+        NS_TEST_EXPECT_MSG_EQ(result.txPackets, 1000, "frames sent");
+        NS_TEST_EXPECT_MSG_EQ(result.rxPackets, 1000, "all arrive");
+        NS_TEST_EXPECT_MSG_EQ(ReadCsv(dir + "/flows.csv").size(), 1, "flows.csv: no ICMP");
+        if (queues)
+        {
+            auto rows = ReadCsv(dir + "/queues.csv");
+            std::map<std::string, uint32_t> enqueued;
+            for (size_t i = 1; i < rows.size(); i++)
+            {
+                if (rows[i][Column(rows, "event")] == "enqueue")
+                {
+                    enqueued[rows[i][Column(rows, "switch")]]++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT(enqueued["spine1"], 300, "spine1 forwards some");
+            NS_TEST_EXPECT_MSG_GT(enqueued["spine2"], 300, "spine2 forwards some");
+        }
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * Two paths with different delays: the receiver counts the frames out of order
+ */
+class P4StreamReorderTestCase : public TestCase
+{
+  public:
+    P4StreamReorderTestCase()
+        : TestCase("Two paths of different delays: the receiver counts reordered frames")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        std::string json = R"({"version": 0, "name": "reorder", "stop": "2s", "routing": "ecmp",
+          "switches": [{"name": "s1"}, {"name": "s2"}],
+          "hosts": ["h1", "h2"],
+          "link_defaults": {"rate": "1Gbps"},
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s2"},
+                    {"from": "s1", "to": "s2", "delay": "1us"},
+                    {"from": "s1", "to": "s2", "delay": "100us"}],
+          "streams": [{"from": "h1", "to": "h2", "interval": "10us", "packets": 200,
+                       "start": "1s",
+                       "headers": ["ethernet", "ipv4",
+                                   {"udp": {"src_port": {"increment": [1000, 1063]},
+                                            "dst_port": 9}}]}]})";
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        NS_TEST_EXPECT_MSG_EQ(scenario.GetStreams()[0].name, "stream1", "the default name");
+        scenario.SetOutputDir(CreateTempDirFilename("streams-reorder"));
+        scenario.Build();
+        scenario.Run();
+
+        const auto& result = scenario.GetStreamResults()[0];
+        NS_TEST_EXPECT_MSG_EQ(result.rxPackets, 200, "all arrive");
+        NS_TEST_EXPECT_MSG_GT(result.reordered, 0, "some overtake others");
+        NS_TEST_EXPECT_MSG_GT(result.delayMax - result.delayMin,
+                              90000,
+                              "the paths differ by 99 us");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * basic_tunnel.p4 acts on the headers that its parser reads, and only on those
+ */
+class P4StreamParserTestCase : public TestCase
+{
+  public:
+    P4StreamParserTestCase()
+        : TestCase("Streams and a parser: a header the parser reads, and one it does not")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        bool queues = P4Scenario::HasQueueTraces();
+        // myTunnel (proto_id, dst_id) after EtherType 0xDC, as basic_tunnel.p4 parses it,
+        // or after 0x88b5, which its parser does not know
+        const std::string tunnel = R"({"custom": {"fields": [
+            {"name": "proto_id", "bits": 16, "value": "0x0800"},
+            {"name": "dst_id", "bits": 16, "value": 2}]}})";
+        std::string json = R"({"version": 0, "name": "parser", "stop": "3s",
+          "switches": [{"name": "s1",
+                        "program": "p4sim:examples/p4src/basic_tunnel/basic_tunnel.json",
+                        "flow_table": "basic-tunnel/s1.txt"}],
+          "hosts": ["h1", "h2", "h3"],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"},
+                    {"from": "h3", "to": "s1"}],
+          "streams": [
+            {"name": "tunnel", "from": "h1", "to": "h2", "interval": "1ms", "packets": 20,
+             "start": "1s", "headers": [{"ethernet": {"type": "0xdc"}}, TUNNEL,
+                                        {"ipv4": {"dst": "10.0.0.3"}}]},
+            {"name": "unknown-type", "from": "h1", "to": "h2", "interval": "1ms",
+             "packets": 20, "start": "1s",
+             "headers": [{"ethernet": {"type": "0x88b5"}}, TUNNEL]},
+            {"name": "plain-ipv4", "from": "h1", "to": "h3", "interval": "1ms", "packets": 20,
+             "start": "1s", "headers": ["ethernet", "ipv4", {"udp": {"dst_port": 9}}]}],
+          "output": {"queues": QUEUES}})";
+        json = Replace(Replace(Replace(json, "TUNNEL", tunnel), "TUNNEL", tunnel),
+                       "QUEUES",
+                       queues ? "true" : "false");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR + "/examples/scenarios");
+        std::string dir = CreateTempDirFilename("streams-parser");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        const auto& results = scenario.GetStreamResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), 3, "three streams");
+        NS_TEST_EXPECT_MSG_EQ(results[0].rxPackets, 20, "tunnel: to h2 by dst_id, not to h3");
+        NS_TEST_EXPECT_MSG_EQ(results[1].txPackets, 20, "unknown-type: sent");
+        NS_TEST_EXPECT_MSG_EQ(results[1].rxPackets, 0, "unknown-type: the parser skips it");
+        NS_TEST_EXPECT_MSG_EQ(results[2].rxPackets, 20, "plain-ipv4: to h3 by its address");
+        NS_TEST_EXPECT_MSG_EQ(ReadCsv(dir + "/flows.csv").size(), 1, "flows.csv: no flows");
+        if (queues)
+        {
+            // Port 0 (back to h1): unknown-type; port 1 (h2): tunnel; port 2 (h3): plain-ipv4
+            auto rows = ReadCsv(dir + "/queues.csv");
+            std::map<std::string, uint32_t> enqueued;
+            for (size_t i = 1; i < rows.size(); i++)
+            {
+                if (rows[i][Column(rows, "event")] == "enqueue")
+                {
+                    enqueued[rows[i][Column(rows, "port")]]++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(enqueued["0"], 20, "port 0: the frames the parser skips");
+            NS_TEST_EXPECT_MSG_EQ(enqueued["1"], 20, "port 1: tunnel");
+            NS_TEST_EXPECT_MSG_EQ(enqueued["2"], 20, "port 2: plain-ipv4");
+        }
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -1106,6 +1512,11 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4ScenarioRoutesTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioLeafSpineTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioPathsTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamFramesTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamSwitchTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamVxlanTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamReorderTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamParserTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 

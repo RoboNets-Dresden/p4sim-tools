@@ -21,6 +21,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 
 using namespace ns3;
 
@@ -72,7 +73,11 @@ main(int argc, char* argv[])
         std::cout << "scenario " << scenario.GetName() << ": " << scenario.GetSwitches().size()
                   << " switches, " << scenario.GetHosts().size() << " hosts, "
                   << scenario.GetLinks().size() << " links, " << scenario.GetApplications().size()
-                  << " applications, " << scenario.GetStopTime().GetSeconds() << " s"
+                  << " applications, "
+                  << (scenario.GetStreams().empty()
+                          ? ""
+                          : std::to_string(scenario.GetStreams().size()) + " streams, ")
+                  << scenario.GetStopTime().GetSeconds() << " s"
                   << (scenario.GetThreads() > 0
                           ? ", " + std::to_string(scenario.GetThreads()) + " threads"
                           : "")
@@ -104,6 +109,30 @@ main(int argc, char* argv[])
                       << std::right << std::setw(9) << Count(results[i].txPackets) << std::setw(10)
                       << Count(results[i].rxPackets) << std::setw(10) << Count(results[i].lost)
                       << "\n";
+        }
+    }
+    const auto& streams = scenario.GetStreams();
+    const auto& streamResults = scenario.GetStreamResults();
+    if (!streams.empty())
+    {
+        std::cout
+            << "\n  #  stream                            sent  received      lost   delay (us)\n";
+        for (uint32_t i = 0; i < streams.size(); i++)
+        {
+            const auto& result = streamResults[i];
+            std::string name = streams[i].name + " " + streams[i].from +
+                               (streams[i].to.empty() ? "" : " -> " + streams[i].to);
+            std::ostringstream delay;
+            if (result.rxPackets > 0)
+            {
+                delay << std::fixed << std::setprecision(1)
+                      << result.delaySum / double(result.rxPackets) / 1000;
+            }
+            std::cout << std::setw(3) << i << "  " << std::left << std::setw(30) << name
+                      << std::right << std::setw(9) << result.txPackets << std::setw(10)
+                      << result.rxPackets << std::setw(10)
+                      << int64_t(result.txPackets) - int64_t(result.rxPackets) << std::setw(13)
+                      << (result.rxPackets > 0 ? delay.str() : "-") << "\n";
         }
     }
     std::cout << "\nresults in " << scenario.GetOutputDir() << ":";

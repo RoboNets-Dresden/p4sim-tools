@@ -35,6 +35,7 @@
     "hosts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/host"}},
     "links": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/link"}},
     "applications": {"type": "array", "items": {"$ref": "#/$defs/application"}},
+    "streams": {"type": "array", "items": {"$ref": "#/$defs/stream"}, "description": "Frames of headers that the hosts send and count (doc/scenario.md, Streams)"},
     "parallel": {
       "type": "object",
       "additionalProperties": false,
@@ -155,6 +156,97 @@
         "rate": {"$ref": "#/$defs/rate"},
         "delay": {"$ref": "#/$defs/time"},
         "framing": {"enum": ["none", "ethernet"]}
+      }
+    },
+    "fieldNumber": {
+      "description": "A whole number, a MAC or IPv4 address, or hex digits after 0x",
+      "anyOf": [
+        {"type": "integer", "minimum": 0},
+        {"$ref": "#/$defs/mac"},
+        {"$ref": "#/$defs/ipv4"},
+        {"type": "string", "pattern": "^0[xX][0-9a-fA-F]{1,16}$"}
+      ]
+    },
+    "fieldValue": {
+      "description": "The value of a field, or values that change from frame to frame",
+      "anyOf": [
+        {"$ref": "#/$defs/fieldNumber"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "increment": {"type": "array", "prefixItems": [{"$ref": "#/$defs/fieldNumber"}, {"$ref": "#/$defs/fieldNumber"}], "minItems": 2, "maxItems": 2, "description": "[first, last]: first in frame 0, then one more in each frame, back to first after last"},
+            "random": {"type": "array", "prefixItems": [{"$ref": "#/$defs/fieldNumber"}, {"$ref": "#/$defs/fieldNumber"}], "minItems": 2, "maxItems": 2, "description": "[smallest, largest]: any value of them, each as likely"},
+            "list": {"type": "array", "items": {"$ref": "#/$defs/fieldNumber"}, "minItems": 1, "description": "the values in turn"}
+          }
+        }
+      ]
+    },
+    "header": {
+      "description": "A header: its name, or its name and the values of its fields",
+      "oneOf": [
+        {"enum": ["ethernet", "ipv4", "udp"]},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "ethernet": {"type": "object", "additionalProperties": false, "properties": {"dst": {"$ref": "#/$defs/fieldValue"}, "src": {"$ref": "#/$defs/fieldValue"}, "type": {"$ref": "#/$defs/fieldValue"}}},
+            "vlan": {"type": "object", "additionalProperties": false, "required": ["vid"], "properties": {"pcp": {"$ref": "#/$defs/fieldValue"}, "dei": {"$ref": "#/$defs/fieldValue"}, "vid": {"$ref": "#/$defs/fieldValue"}, "type": {"$ref": "#/$defs/fieldValue"}}},
+            "ipv4": {"type": "object", "additionalProperties": false, "properties": {"version": {"$ref": "#/$defs/fieldValue"}, "ihl": {"$ref": "#/$defs/fieldValue"}, "dscp": {"$ref": "#/$defs/fieldValue"}, "ecn": {"$ref": "#/$defs/fieldValue"}, "total_length": {"$ref": "#/$defs/fieldValue"}, "identification": {"$ref": "#/$defs/fieldValue"}, "flags": {"$ref": "#/$defs/fieldValue"}, "fragment_offset": {"$ref": "#/$defs/fieldValue"}, "ttl": {"$ref": "#/$defs/fieldValue"}, "protocol": {"$ref": "#/$defs/fieldValue"}, "checksum": {"$ref": "#/$defs/fieldValue"}, "src": {"$ref": "#/$defs/fieldValue"}, "dst": {"$ref": "#/$defs/fieldValue"}}},
+            "udp": {"type": "object", "additionalProperties": false, "properties": {"src_port": {"$ref": "#/$defs/fieldValue"}, "dst_port": {"$ref": "#/$defs/fieldValue"}, "length": {"$ref": "#/$defs/fieldValue"}, "checksum": {"$ref": "#/$defs/fieldValue"}}},
+            "vxlan": {"type": "object", "additionalProperties": false, "required": ["vni"], "properties": {"flags": {"$ref": "#/$defs/fieldValue"}, "reserved1": {"$ref": "#/$defs/fieldValue"}, "vni": {"$ref": "#/$defs/fieldValue"}, "reserved2": {"$ref": "#/$defs/fieldValue"}}},
+            "custom": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["fields"],
+              "properties": {
+                "fields": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "bits"],
+                    "properties": {
+                      "name": {"$ref": "#/$defs/name"},
+                      "bits": {"type": "integer", "minimum": 1, "maximum": 64},
+                      "value": {"$ref": "#/$defs/fieldValue", "description": "default: 0"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "headers"],
+      "oneOf": [{"required": ["rate"]}, {"required": ["interval"]}],
+      "properties": {
+        "name": {"$ref": "#/$defs/name", "description": "default: stream<n>"},
+        "from": {"$ref": "#/$defs/name", "description": "The host that sends the frames"},
+        "to": {"$ref": "#/$defs/name", "description": "The host whose addresses are the defaults of the destinations"},
+        "headers": {
+          "type": "array",
+          "minItems": 1,
+          "prefixItems": [{"anyOf": [{"const": "ethernet"}, {"type": "object", "required": ["ethernet"]}]}],
+          "items": {"$ref": "#/$defs/header"},
+          "description": "The headers of each frame, the outer Ethernet header first"
+        },
+        "size": {"type": "integer", "minimum": 34, "maximum": 1514, "description": "Bytes of a frame, its Ethernet header included (default: the headers and the trailer of 20 bytes)"},
+        "rate": {"$ref": "#/$defs/rate"},
+        "interval": {"$ref": "#/$defs/time"},
+        "pattern": {"enum": ["constant", "poisson"], "description": "Times between the frames: all the same (default) or exponential"},
+        "packets": {"type": "integer", "minimum": 1, "description": "The most frames to send (default: no limit)"},
+        "start": {"$ref": "#/$defs/time"},
+        "stop": {"$ref": "#/$defs/time"}
       }
     },
     "application": {

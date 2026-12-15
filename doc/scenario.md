@@ -1,6 +1,6 @@
 # Scenario files
 
-A scenario file describes a whole P4sim experiment: the P4 switches with their programs and flow tables, the hosts, the links between them, the applications on the hosts, and the results to write. The runner builds the network in ns-3, runs it and writes the results, without any C++.
+A scenario file describes a whole P4sim experiment: the P4 switches with their programs and flow tables, the hosts, the links between them, the applications on the hosts, streams of frames with headers of your choice, and the results to write. The runner builds the network in ns-3, runs it and writes the results, without any C++.
 
 ```yaml
 version: 0
@@ -93,6 +93,7 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `topology` | | switches, hosts and links of a common shape, in place of `switches`, `hosts` and `links` |
 | `routing` | | `ecmp` or `single-path`: the switches route IPv4 with the program of p4sim-tools (default: `ecmp` with `topology`, else none) |
 | `applications` | | the applications |
+| `streams` | | frames of the headers you choose that hosts send, and count where they arrive |
 | `parallel` | | a run with several threads |
 | `output` | | the results to write |
 
@@ -186,6 +187,71 @@ The applications are those of ns-3. Each has `type`, `host` and `port`, and `sta
 
 `size` is the payload of a packet (`PacketSize`; `SendSize` of `bulk-send`), `bytes` the most bytes to send (`MaxBytes`). A key that a scenario leaves out keeps the default of ns-3.
 
+### streams
+
+A stream is a series of frames that a host sends from its device, with the headers that the stream lists: Ethernet, VLAN, IPv4, UDP, VXLAN and headers of your own. Each host counts the frames of the streams that reach it; `streams.csv` has the result of each stream.
+
+```yaml
+streams:
+  - name: tenant-a             # default: stream1, stream2, ...
+    from: h1                   # the host that sends
+    to: h3                     # the host whose addresses fill the destinations
+    rate: 40Mbps               # or interval: 200us
+    pattern: poisson           # or constant (default)
+    size: 1000                 # bytes of a frame, its Ethernet header included
+    start: 1s
+    stop: 2s
+    headers:
+      - ethernet               # to the gateway of h1; the device of h1 writes it
+      - ipv4                   # h1 to h3
+      - udp: {src_port: {random: [49152, 65535]}}   # dst_port 4789 before vxlan
+      - vxlan: {vni: 100}
+      - ethernet: {src: "02:00:00:00:01:01", dst: "02:00:00:00:01:02"}
+      - ipv4: {src: 192.168.1.1, dst: 192.168.1.2}
+      - udp: {src_port: 5000, dst_port: 6000}
+```
+
+| Key | | Meaning |
+|---|---|---|
+| `name` | | its name (default: `stream<n>`, from 1) |
+| `from` | required | the host that sends the frames |
+| `to` | | the host whose MAC and IPv4 addresses are the defaults of the destination fields |
+| `headers` | required | the headers of each frame, the outer `ethernet` header first |
+| `size` | | the bytes of a frame, its Ethernet header included, without FCS: at most 1514 (default: the headers and the trailer); zeros fill the room between the headers and the trailer |
+| `rate`, `interval` | one of them | the rate of the frames, or the time between two of them |
+| `pattern` | | `constant` (default) or `poisson`: times between the frames from an exponential distribution, with the mean that `rate` or `interval` gives; stream n (from 0) draws them and the `random` values from ns-3's random streams 2n and 2n+1, so they depend only on `seed`, `run` and the place of the stream in the list |
+| `packets` | | the most frames to send (default: no limit) |
+| `start`, `stop` | | when the stream starts (default: `0s`) and stops (default: the end of the simulation) |
+
+A header is its name, or its name and the values of some of its fields; the other fields get their defaults:
+
+| Header | Fields (bits): defaults |
+|---|---|
+| `ethernet` | `dst` (48): the MAC address of `to`; `src` (48): of the sender; `type` (16): by the next header |
+| `vlan` | `pcp` (3): 0; `dei` (1): 0; `vid` (12): required; `type` (16): by the next header |
+| `ipv4` | `version` (4): 4; `ihl` (4): 5; `dscp` (6): 0; `ecn` (2): 0; `total_length` (16): of each frame; `identification` (16): the number of the frame; `flags` (3): 0; `fragment_offset` (13): 0; `ttl` (8): 64; `protocol` (8): by the next header; `checksum` (16): of each frame; `src` (32): the address of the sender; `dst` (32): of `to` |
+| `udp` | `src_port` (16): 49152; `dst_port` (16): 4789 before `vxlan`, else required; `length` (16): of each frame; `checksum` (16): 0, none |
+| `vxlan` | `flags` (8): 0x08; `reserved1` (24): 0; `vni` (24): required; `reserved2` (8): 0 |
+| `custom` | `fields`: a list of `{name, bits, value}`, with `bits` 1 to 64 and `value` 0 by default; whole bytes in all |
+
+`type` by the next header is 0x8100 before `vlan`, 0x0800 before `ipv4`, and 0x88b5 (the EtherType for local experiments) after the last header; `protocol` is 17 before `udp` and 253 (for experiments) after the last header. Before another header the stream gives them. A length or checksum that the stream gives stays as it is in all frames.
+
+The device of the host writes the first `ethernet` header, as for any packet it sends: its `src` is the MAC address of the host, and `dst` and `type` are the same in all frames. `dst` is by default the MAC address of `to` when `to` is in the network of the sender or the sender has no gateway, else that of the sender's gateway.
+
+A value is a whole number, a MAC or IPv4 address, or hex digits after `0x` (`0x88b5`). Instead of a value, a field (not in the first header) may change from frame to frame:
+
+| Form | Values |
+|---|---|
+| `{increment: [first, last]}` | first in frame 0, then one more in each frame, and first again after last |
+| `{random: [smallest, largest]}` | any of them, each as likely |
+| `{list: [a, b, c]}` | the values in turn |
+
+Each frame ends with a trailer of 20 bytes, by which the hosts count the frames: the number of the stream (32 bits, from 0), the number of the frame (32 bits, from 0), when it was sent in nanoseconds (64 bits), and `0x50345354` ("P4ST"). Each host reads the trailer of all frames that reach it, whatever their headers. Where the first IPv4 header of a stream goes to a host and a UDP header with a fixed destination port follows it, the runner opens a UDP socket on that port of the host, unless an application of the scenario listens there, so that the host does not answer each frame with ICMP "port unreachable"; where the port changes from frame to frame, the host answers, and `flows.csv` shows the ICMP packets. `flows.csv` leaves the frames of streams out.
+
+The frames reach the P4 program as they are, and its parser decides what the switch reads of them. A program that forwards by the outer headers needs to parse only those: the rest passes as payload. [vxlan-leaf-spine.yaml](../examples/scenarios/vxlan-leaf-spine.yaml) sends VXLAN through the router of `routing`, which parses the outer Ethernet, IPv4 and UDP headers, forwards by the IPv4 destination and spreads the frames over the spines by their UDP ports; [custom-headers.yaml](../examples/scenarios/custom-headers.yaml) sends a VLAN tag and a header of its own through `hello.p4`, which parses only Ethernet.
+
+A program that acts on a header must parse it: its parser selects the header by the value that the stream writes before it (EtherType, IP protocol or UDP port), and extracts its fields with the widths and in the order of the stream. The streams pack the fields most significant bit first, as P4 extracts them. The defaults before `vlan`, `ipv4` and `vxlan` are the standard values; before `custom`, the stream gives the value that the parser expects. Nothing checks that a stream and a parser agree: a frame that the parser reads otherwise goes where the program sends it, and `streams.csv` counts it as lost unless it reaches the host. [basic-tunnel.yaml](../examples/scenarios/basic-tunnel.yaml) shows both with P4sim's `basic_tunnel.p4`: a header of its own after the EtherType its parser selects is forwarded by its `dst_id`; the same header after another EtherType is not.
+
 ### parallel
 
 | Key | Meaning |
@@ -193,7 +259,7 @@ The applications are those of ns-3. Each has `type`, `host` and `port`, and `sta
 | `threads` | runs the scenario with that many threads of Unison's multithreaded simulator (default: 0, none); needs an ns-3 of Unison configured with `--enable-mtp` |
 | `lookahead` | a link with a shorter delay keeps its two ends in one system (default: `0s`: any delay above 0 cuts) |
 
-The runner partitions the network with P4sim's `P4MtpHelper::Partition(lookahead, P2P_AND_ETHERNET_LINKS)`. `output.flows` is false then.
+The runner partitions the network with P4sim's `P4MtpHelper::Partition(lookahead, P2P_AND_ETHERNET_LINKS)`. `output.flows` is false then; `streams.csv` works with threads.
 
 A run with threads gives the results of a run without them, except where events happen at the same time: their order may differ. Two packets that reach a full queue at the same time are an example: which one is dropped depends on that order. Senders that start at the same instant and send at multiples of one interval cause such ties; start one of them a little later, as [two-switches.yaml](../examples/scenarios/two-switches.yaml) does.
 
@@ -218,11 +284,14 @@ The runner writes into the output folder:
 | `run.json` | the versions of P4sim and ns-3, seed, run, stop time and threads |
 | `apps.csv` | each application: packets and bytes it sent and received, and the packets `udp-server` lost |
 | `flows.csv` | each IPv4 flow between the hosts: packets, loss and delay |
+| `streams.csv` | with `streams`: each stream: frames, loss, reordering and delay |
 | `queues.csv` | each packet that entered, left or was dropped from the output queues of a switch |
 | `<host>.pcap` | the frames of a host |
 
 `apps.csv` leaves a cell empty where an application does not count: a server does not count what it sends.
 
 `flows.csv` has one row per flow (addresses, protocol and ports), in the order the flows appeared, with the IPv4 packets and bytes (headers included) sent and received, `lost_packets` (sent minus received by the end of the simulation: let senders stop before it), and the mean, shortest and longest delay and the mean jitter in nanoseconds. The runner logs the packets where the hosts send them (`SendOutgoing` of `Ipv4L3Protocol`) and receive them (`LocalDeliver`), and matches them by addresses, protocol and IPv4 identification, which P4 programs keep. ns-3's flow monitor cannot measure through P4 switches: it marks packets with a packet tag, and a P4 switch sends a new packet without it.
+
+`streams.csv` has one row per stream: `stream` (its number, from 0), `name`, `from`, `to`, the frames and bytes sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, with their Ethernet headers), `lost_packets` (sent minus received by the end of the simulation), `reordered_packets` (frames that arrived after a later frame of the stream), the mean, shortest and longest delay and the mean jitter in nanoseconds, when the first frame was sent and when the last one arrived. A frame counts as sent when the host sends it, even if the queue of its device drops it; a frame that reaches several hosts (to a broadcast address) counts once at each.
 
 `queues.csv` has one row per event (`enqueue`, `dequeue`, `drop`) with the time, the switch, the port, the queue (on dequeue), the bytes of the packet, the packets in its queue and at its port, the time it spent in the queues, and BMv2's packet and copy id. These are the traces `QueueEnqueue`, `QueueDequeue` and `QueueDrop` of `P4SwitchNetDevice`: v1model and PSA switches without `EnableVoqFabric`, and PNA.

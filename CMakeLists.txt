@@ -32,8 +32,10 @@ build_lib(
   LIBNAME p4sim-tools
   SOURCE_FILES
     model/p4-scenario.cc
+    model/p4-traffic.cc
   HEADER_FILES
     model/p4-scenario.h
+    model/p4-traffic.h
   LIBRARIES_TO_LINK
     ${libp4sim}
     ${libinternet}

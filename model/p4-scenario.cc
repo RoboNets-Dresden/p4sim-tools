@@ -16,6 +16,8 @@
 #include "ns3/network-module.h"
 #include "ns3/p4-helper.h"
 #include "ns3/p4-switch-net-device.h"
+#include "ns3/packet-socket-factory.h"
+#include "ns3/packet-socket-helper.h"
 #include "ns3/switched-ethernet-channel.h"
 #include "ns3/switched-ethernet-helper.h"
 
@@ -36,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <json/json.h>
 #include <regex>
 #include <set>
@@ -130,6 +133,7 @@ class P4ScenarioFlowLog
     }
 
     std::map<Key, Flow> flows; ///< the flows
+    bool streams{false};       ///< the scenario has streams, whose frames flows.csv leaves out
     /// The packets on their way: (source, destination, protocol, identification) => sent, in ns
     std::map<std::tuple<uint32_t, uint32_t, uint8_t, uint16_t>, int64_t> sent;
 };
@@ -573,6 +577,192 @@ SwitchAttributes(const std::string& where, const Json::Value& attributes)
     return result;
 }
 
+/// A field of a header that streams know, and where its value comes from
+struct HeaderField
+{
+    /// Where the value comes from when the stream does not give it
+    enum Default
+    {
+        VALUE,         ///< value
+        REQUIRED,      ///< nowhere: the stream gives it
+        NEXT_TYPE,     ///< the EtherType of the next header
+        NEXT_PROTOCOL, ///< the IP protocol of the next header
+        UDP_PORT,      ///< 4789 before VXLAN; else the stream gives it
+        LENGTH,        ///< the bytes from the header to the end of each frame
+        CHECKSUM,      ///< the IPv4 header checksum of each frame
+        SEQUENCE,      ///< the number of the frame, modulo 2^16
+        SRC_MAC,       ///< the MAC address of the sender
+        DST_MAC,       ///< of the receiver, or of the sender's gateway in the outer header
+        SRC_IP,        ///< the address of the sender
+        DST_IP,        ///< the address of the receiver
+    };
+
+    std::string name;  ///< its name
+    uint32_t bits;     ///< its width
+    Default from;      ///< where its value comes from
+    uint64_t value{0}; ///< VALUE: the value
+};
+
+/// The headers that streams know, field by field
+const std::map<std::string, std::vector<HeaderField>> HEADERS{
+    {"ethernet",
+     {{"dst", 48, HeaderField::DST_MAC},
+      {"src", 48, HeaderField::SRC_MAC},
+      {"type", 16, HeaderField::NEXT_TYPE}}},
+    {"vlan",
+     {{"pcp", 3, HeaderField::VALUE, 0},
+      {"dei", 1, HeaderField::VALUE, 0},
+      {"vid", 12, HeaderField::REQUIRED},
+      {"type", 16, HeaderField::NEXT_TYPE}}},
+    {"ipv4",
+     {{"version", 4, HeaderField::VALUE, 4},
+      {"ihl", 4, HeaderField::VALUE, 5},
+      {"dscp", 6, HeaderField::VALUE, 0},
+      {"ecn", 2, HeaderField::VALUE, 0},
+      {"total_length", 16, HeaderField::LENGTH},
+      {"identification", 16, HeaderField::SEQUENCE},
+      {"flags", 3, HeaderField::VALUE, 0},
+      {"fragment_offset", 13, HeaderField::VALUE, 0},
+      {"ttl", 8, HeaderField::VALUE, 64},
+      {"protocol", 8, HeaderField::NEXT_PROTOCOL},
+      {"checksum", 16, HeaderField::CHECKSUM},
+      {"src", 32, HeaderField::SRC_IP},
+      {"dst", 32, HeaderField::DST_IP}}},
+    {"udp",
+     {{"src_port", 16, HeaderField::VALUE, 49152},
+      {"dst_port", 16, HeaderField::UDP_PORT},
+      {"length", 16, HeaderField::LENGTH},
+      {"checksum", 16, HeaderField::VALUE, 0}}},
+    {"vxlan",
+     {{"flags", 8, HeaderField::VALUE, 0x08},
+      {"reserved1", 24, HeaderField::VALUE, 0},
+      {"vni", 24, HeaderField::REQUIRED},
+      {"reserved2", 8, HeaderField::VALUE, 0}}},
+};
+
+/// The EtherType that a header of streams gets after \p next; -1 for none it knows
+int64_t
+NextEtherType(const std::string& next)
+{
+    return next == "vlan" ? 0x8100 : next == "ipv4" ? 0x0800 : next.empty() ? 0x88b5 : -1;
+}
+
+/// \return a MAC address in "aa:bb:cc:dd:ee:ff" as a number
+uint64_t
+MacNumber(const std::string& mac)
+{
+    std::string hex;
+    std::copy_if(mac.begin(), mac.end(), std::back_inserter(hex), [](char c) { return c != ':'; });
+    return std::stoull(hex, nullptr, 16);
+}
+
+/// \return a field value of \p bits bits: a number, a MAC or IPv4 address, or "0x" and hex digits
+uint64_t
+FieldNumber(const std::string& where, const Json::Value& value, uint32_t bits)
+{
+    static const std::regex HEX_RE("^0[xX][0-9a-fA-F]{1,16}$");
+    const std::string expected =
+        "expected a whole number, a MAC or IPv4 address, or hex digits such as \"0x88b5\", got ";
+    uint64_t number = 0;
+    if (value.isIntegral() && value.isUInt64())
+    {
+        number = value.asUInt64();
+    }
+    else if (value.isString() && std::regex_match(value.asString(), MAC_RE))
+    {
+        number = MacNumber(value.asString());
+    }
+    else if (value.isString() && std::regex_match(value.asString(), IPV4_RE))
+    {
+        number = ParseIpv4(where, value.asString());
+    }
+    else if (value.isString() && std::regex_match(value.asString(), HEX_RE))
+    {
+        number = std::stoull(value.asString().substr(2), nullptr, 16);
+    }
+    else
+    {
+        Fail(where,
+             expected + (value.isNumeric() ? std::string("a number below 0 or with a fraction")
+                                           : Kind(value)));
+    }
+    if (bits < 64 && number >> bits != 0)
+    {
+        Fail(where, std::to_string(number) + " does not fit in " + std::to_string(bits) + " bits");
+    }
+    return number;
+}
+
+/**
+ * The value of a field of \p bits bits: a fixed value into \p fixed, or a value
+ * that changes from frame to frame into \p change. \return whether it changes
+ */
+bool
+FieldValue(const std::string& where,
+           const Json::Value& value,
+           uint32_t bits,
+           uint64_t* fixed,
+           P4TrafficTemplate::Field* change)
+{
+    if (!value.isObject())
+    {
+        *fixed = FieldNumber(where, value, bits);
+        return false;
+    }
+    const std::vector<std::string> kinds{"increment", "random", "list"};
+    if (value.size() != 1 ||
+        std::find(kinds.begin(), kinds.end(), value.getMemberNames()[0]) == kinds.end())
+    {
+        Fail(where,
+             "expected a value, or one of {increment: [first, last]}, {random: [smallest, "
+             "largest]} and {list: [values]}");
+    }
+    const std::string kind = value.getMemberNames()[0];
+    const Json::Value& values = value[kind];
+    const std::string at = Key(where, kind);
+    change->bits = bits;
+    if (kind == "list")
+    {
+        if (!values.isArray() || values.empty())
+        {
+            Fail(at, "expected a list of values, got " + Kind(values));
+        }
+        change->kind = P4TrafficTemplate::Field::LIST;
+        for (Json::ArrayIndex i = 0; i < values.size(); i++)
+        {
+            change->values.push_back(FieldNumber(Item(at, i), values[i], bits));
+        }
+        return true;
+    }
+    if (!values.isArray() || values.size() != 2)
+    {
+        Fail(at, "expected [first, last], got " + Kind(values));
+    }
+    change->kind = kind == "increment" ? P4TrafficTemplate::Field::INCREMENT
+                                       : P4TrafficTemplate::Field::RANDOM;
+    change->first = FieldNumber(Item(at, 0), values[0], bits);
+    change->last = FieldNumber(Item(at, 1), values[1], bits);
+    if (change->last < change->first)
+    {
+        Fail(at, "the last value is below the first");
+    }
+    return true;
+}
+
+/// \return \p number as a MAC address
+Mac48Address
+MacOf(uint64_t number)
+{
+    uint8_t bytes[6];
+    for (uint32_t i = 0; i < 6; i++)
+    {
+        bytes[i] = uint8_t(number >> (40 - 8 * i));
+    }
+    Mac48Address mac;
+    mac.CopyFrom(bytes);
+    return mac;
+}
+
 /// The settings of a link: those of link_defaults, then those of the link
 void
 ReadLinkSettings(const Fields& fields, P4Scenario::Link* link)
@@ -703,6 +893,11 @@ LogSent(P4ScenarioFlowLog* log, const Ipv4Header& header, Ptr<const Packet> payl
 void
 LogReceived(P4ScenarioFlowLog* log, const Ipv4Header& header, Ptr<const Packet> payload, uint32_t)
 {
+    P4TrafficTemplate::Trailer trailer;
+    if (log->streams && P4TrafficTemplate::ReadTrailer(payload, &trailer))
+    {
+        return; // a frame of a stream, in streams.csv
+    }
     int64_t now = Simulator::Now().GetNanoSeconds();
     P4ScenarioFlowLog::Flow& flow = log->Get(FlowKey(header, payload));
     flow.rxPackets++;
@@ -815,6 +1010,7 @@ P4Scenario::Parse(const Json::Value& root)
                 "hosts",
                 "links",
                 "applications",
+                "streams",
                 "parallel",
                 "output"});
     const Json::Value& version = top.Get("version");
@@ -946,6 +1142,7 @@ P4Scenario::Parse(const Json::Value& root)
     }
     ParseApplications(top.Has("applications") ? top.Get("applications")
                                               : Json::Value(Json::arrayValue));
+    ParseStreams(top.Has("streams") ? top.Get("streams") : Json::Value(Json::arrayValue));
     ParseOutput(top.Has("output") ? top.Get("output") : Json::Value(Json::objectValue));
 }
 
@@ -1869,6 +2066,438 @@ P4Scenario::ComputeRoutes()
     }
 }
 
+void
+P4Scenario::ParseStreams(const Json::Value& list)
+{
+    if (!list.isArray())
+    {
+        Fail("streams", "expected a list of streams, got " + Kind(list));
+    }
+    std::set<std::string> names;
+    std::set<std::pair<uint32_t, uint16_t>> discards; // (host, port)
+    for (Json::ArrayIndex i = 0; i < list.size(); i++)
+    {
+        Fields fields(list[i],
+                      Item("streams", i),
+                      {"name",
+                       "from",
+                       "to",
+                       "headers",
+                       "size",
+                       "rate",
+                       "interval",
+                       "pattern",
+                       "packets",
+                       "start",
+                       "stop"});
+        Stream stream;
+        stream.name = fields.String("name", "stream" + std::to_string(i + 1));
+        if (!std::regex_match(stream.name, NAME_RE))
+        {
+            Fail(fields.Where("name"),
+                 "expected a letter, then letters, digits, _, . or -, got " + Quote(stream.name));
+        }
+        if (!names.insert(stream.name).second)
+        {
+            Fail(fields.Where("name"), "another stream has the name " + Quote(stream.name));
+        }
+        stream.from = fields.String("from");
+        int from = FindHost(stream.from);
+        if (from < 0)
+        {
+            Fail(fields.Where("from"), "no host named " + Quote(stream.from));
+        }
+        int to = -1;
+        if (fields.Has("to"))
+        {
+            stream.to = fields.String("to");
+            to = FindHost(stream.to);
+            if (to < 0)
+            {
+                Fail(fields.Where("to"), "no host named " + Quote(stream.to));
+            }
+        }
+        const Host& sender = m_hosts[from];
+        auto receiver = [&](const std::string& where) -> const Host& {
+            if (to < 0)
+            {
+                Fail(where, "give it, or the host the stream goes to (to)");
+            }
+            return m_hosts[to];
+        };
+
+        // The headers: a name, or a name and its fields
+        const Json::Value& headers = fields.Get("headers");
+        const std::string at = fields.Where("headers");
+        if (!headers.isArray() || headers.empty())
+        {
+            Fail(at,
+                 "expected a list of headers, the outer Ethernet header first, got " +
+                     Kind(headers));
+        }
+        std::vector<Json::Value> settings;
+        for (Json::ArrayIndex k = 0; k < headers.size(); k++)
+        {
+            const Json::Value& item = headers[k];
+            std::string name;
+            Json::Value given(Json::objectValue);
+            if (item.isString())
+            {
+                name = item.asString();
+            }
+            else if (item.isObject() && item.size() == 1)
+            {
+                name = item.getMemberNames()[0];
+                given = item[name];
+                if (!given.isObject())
+                {
+                    Fail(Key(Item(at, k), name),
+                         "expected a mapping of its fields, got " + Kind(given));
+                }
+            }
+            else
+            {
+                Fail(Item(at, k),
+                     "expected a header, such as ipv4 or {ipv4: {ttl: 8}}, got " + Kind(item));
+            }
+            if (name != "custom" && HEADERS.count(name) == 0)
+            {
+                Fail(Item(at, k),
+                     "unknown header " + Quote(name) +
+                         " (ethernet, vlan, ipv4, udp, vxlan, custom)");
+            }
+            stream.headers.push_back(name);
+            settings.push_back(given);
+        }
+        if (stream.headers[0] != "ethernet")
+        {
+            Fail(Item(at, 0),
+                 "expected ethernet: the first header is the outer Ethernet header, which the "
+                 "device of the host sends");
+        }
+
+        // The bytes of the headers after the outer Ethernet header, and their fields
+        P4TrafficTemplate& frames = stream.frames;
+        frames.stream = i;
+        // The destination of the first IPv4 header and the port of the UDP header right
+        // after it, if they stay the same: its host gets a sink on the port, so that ns-3
+        // does not answer each frame with ICMP "port unreachable"
+        int firstIpv4 = -1;
+        int64_t ipv4Dst = -1;
+        int64_t udpPort = -1;
+        for (uint32_t k = 0; k < stream.headers.size(); k++)
+        {
+            const std::string& name = stream.headers[k];
+            const std::string where = Key(Item(at, k), name);
+            const std::string next = k + 1 < stream.headers.size() ? stream.headers[k + 1] : "";
+            const bool outer = k == 0;
+            if (name == "ipv4" && firstIpv4 < 0)
+            {
+                firstIpv4 = k;
+            }
+
+            // The fields of the header, with the values the stream gives
+            std::vector<HeaderField> format;
+            std::vector<const Json::Value*> values;
+            if (name == "custom")
+            {
+                Fields custom(settings[k], where, {"fields"});
+                const Json::Value& customFields = custom.Get("fields");
+                if (!customFields.isArray() || customFields.empty())
+                {
+                    Fail(custom.Where("fields"),
+                         "expected a list of fields such as {name: kind, bits: 8, value: 1}, "
+                         "got " +
+                             Kind(customFields));
+                }
+                for (Json::ArrayIndex f = 0; f < customFields.size(); f++)
+                {
+                    Fields field(customFields[f],
+                                 Item(custom.Where("fields"), f),
+                                 {"name", "bits", "value"});
+                    std::string fieldName = field.String("name");
+                    if (!std::regex_match(fieldName, NAME_RE))
+                    {
+                        Fail(field.Where("name"),
+                             "expected a letter, then letters, digits, _, . or -, got " +
+                                 Quote(fieldName));
+                    }
+                    uint64_t bits = field.Uint("bits", 64);
+                    if (bits == 0)
+                    {
+                        Fail(field.Where("bits"), "must be 1 to 64");
+                    }
+                    format.push_back({fieldName, uint32_t(bits), HeaderField::VALUE, 0});
+                    values.push_back(field.Has("value") ? &customFields[f]["value"] : nullptr);
+                }
+            }
+            else
+            {
+                format = HEADERS.at(name);
+                std::vector<std::string> keys;
+                for (const auto& field : format)
+                {
+                    keys.push_back(field.name);
+                }
+                Fields given(settings[k], where, keys);
+                for (const auto& field : format)
+                {
+                    values.push_back(given.Has(field.name) ? &settings[k][field.name] : nullptr);
+                }
+            }
+            uint32_t bits = 0;
+            for (const auto& field : format)
+            {
+                bits += field.bits;
+            }
+            if (bits % 8 != 0)
+            {
+                Fail(where,
+                     "its fields have " + std::to_string(bits) +
+                         " bits, not a whole number of bytes");
+            }
+
+            const uint32_t offset = frames.headers.size(); // its first byte
+            if (!outer)
+            {
+                frames.headers.resize(offset + bits / 8, 0);
+            }
+            P4TrafficTemplate::Ipv4Fill ipv4{offset, true, true};
+            bool udpLength = false;
+            uint32_t bit = offset * 8;
+            for (uint32_t f = 0; f < format.size(); f++)
+            {
+                const HeaderField& field = format[f];
+                const std::string fieldWhere = Key(where, field.name);
+                uint64_t value = 0;
+                P4TrafficTemplate::Field change;
+                bool changes = false;
+                if (values[f] != nullptr)
+                {
+                    if (outer && field.name == "src")
+                    {
+                        Fail(fieldWhere, "the device of the host sends its own MAC address");
+                    }
+                    changes = FieldValue(fieldWhere, *values[f], field.bits, &value, &change);
+                    if (outer && changes)
+                    {
+                        Fail(fieldWhere,
+                             "the device of the host writes the outer Ethernet header: its "
+                             "fields stay the same in all frames");
+                    }
+                    if (field.from == HeaderField::LENGTH)
+                    {
+                        ipv4.length = false; // the stream gives it
+                    }
+                    if (field.from == HeaderField::CHECKSUM)
+                    {
+                        ipv4.checksum = false;
+                    }
+                }
+                else
+                {
+                    switch (field.from)
+                    {
+                    case HeaderField::VALUE:
+                        value = field.value;
+                        break;
+                    case HeaderField::REQUIRED:
+                        Fail(where, "missing field " + Quote(field.name));
+                    case HeaderField::NEXT_TYPE: {
+                        int64_t type = NextEtherType(next);
+                        if (type < 0)
+                        {
+                            Fail(where,
+                                 "give type, the EtherType of the next header (" + next + ")");
+                        }
+                        value = type;
+                        break;
+                    }
+                    case HeaderField::NEXT_PROTOCOL:
+                        if (next != "udp" && !next.empty())
+                        {
+                            Fail(where,
+                                 "give protocol, the IP protocol of the next header (" + next +
+                                     ")");
+                        }
+                        value = next == "udp" ? IP_UDP : 253; // 253: for experiments (RFC 3692)
+                        break;
+                    case HeaderField::UDP_PORT:
+                        if (next != "vxlan")
+                        {
+                            Fail(where, "missing field \"dst_port\"");
+                        }
+                        value = 4789;
+                        break;
+                    case HeaderField::LENGTH:
+                        udpLength = name == "udp";
+                        break;
+                    case HeaderField::CHECKSUM:
+                        break;
+                    case HeaderField::SEQUENCE:
+                        changes = true;
+                        change.kind = P4TrafficTemplate::Field::INCREMENT;
+                        change.first = 0;
+                        change.last = 0xffff;
+                        break;
+                    case HeaderField::SRC_MAC:
+                        value = MacNumber(sender.mac);
+                        break;
+                    case HeaderField::DST_MAC: {
+                        const Host& host = receiver(fieldWhere);
+                        uint32_t mask = PrefixMask(sender.prefix);
+                        bool local =
+                            (ParseIpv4("", sender.ip) & mask) == (ParseIpv4("", host.ip) & mask);
+                        // The outer header goes to the gateway unless the receiver is in the
+                        // network
+                        value = MacNumber(outer && !local && !sender.gatewayMac.empty()
+                                              ? sender.gatewayMac
+                                              : host.mac);
+                        break;
+                    }
+                    case HeaderField::SRC_IP:
+                        value = ParseIpv4("", sender.ip);
+                        break;
+                    case HeaderField::DST_IP:
+                        value = ParseIpv4("", receiver(fieldWhere).ip);
+                        break;
+                    }
+                }
+
+                if (outer)
+                {
+                    if (field.name == "dst")
+                    {
+                        frames.destination = MacOf(value);
+                    }
+                    else if (field.name == "type")
+                    {
+                        frames.etherType = uint16_t(value);
+                    }
+                }
+                else if (changes)
+                {
+                    change.offset = bit;
+                    change.bits = field.bits;
+                    frames.fields.push_back(change);
+                }
+                else
+                {
+                    P4TrafficTemplate::WriteBits(frames.headers, bit, field.bits, value);
+                }
+                if (name == "ipv4" && field.name == "dst" && int(k) == firstIpv4)
+                {
+                    ipv4Dst = changes ? -1 : int64_t(value);
+                }
+                if (name == "udp" && field.name == "dst_port" && int(k) == firstIpv4 + 1)
+                {
+                    udpPort = changes ? -1 : int64_t(value);
+                }
+                bit += outer ? 0 : field.bits;
+            }
+            if (name == "ipv4" && (ipv4.length || ipv4.checksum))
+            {
+                frames.ipv4.push_back(ipv4);
+            }
+            if (name == "udp" && udpLength)
+            {
+                frames.udp.push_back({offset});
+            }
+        }
+        for (uint32_t h = 0; h < m_hosts.size() && ipv4Dst >= 0 && udpPort >= 0; h++)
+        {
+            if (ParseIpv4("", m_hosts[h].ip) != uint64_t(ipv4Dst))
+            {
+                continue;
+            }
+            bool listens = false; // an application of the scenario takes the frames
+            for (const auto& app : m_apps)
+            {
+                listens |= app.host == m_hosts[h].name && app.port == udpPort &&
+                           (app.type == "udp-echo-server" || app.type == "udp-server" ||
+                            (app.type == "packet-sink" && app.protocol == "udp"));
+            }
+            if (!listens)
+            {
+                discards.insert({h, uint16_t(udpPort)});
+            }
+        }
+
+        // The size of the frames and the time between them
+        const uint32_t smallest = P4TrafficTemplate::ETHERNET_SIZE + frames.headers.size() +
+                                  P4TrafficTemplate::TRAILER_SIZE;
+        const uint32_t largest = 1514; // the MTU of the hosts and the Ethernet header
+        frames.frameSize = fields.Has("size") ? fields.Uint("size", largest) : smallest;
+        if (frames.frameSize < smallest)
+        {
+            Fail(fields.Has("size") ? fields.Where("size") : at,
+                 "must be " + std::to_string(smallest) +
+                     " or more: the headers and the trailer of " +
+                     std::to_string(P4TrafficTemplate::TRAILER_SIZE) + " bytes");
+        }
+        if (frames.frameSize > largest)
+        {
+            Fail(at,
+                 "the headers and the trailer have " + std::to_string(smallest) +
+                     " bytes; a frame has at most " + std::to_string(largest));
+        }
+        if (fields.Has("rate") == fields.Has("interval"))
+        {
+            Fail(fields.Where(), "give rate or interval, one of them");
+        }
+        if (fields.Has("rate"))
+        {
+            const Json::Value& rate = fields.Get("rate");
+            if (!rate.isString() || !std::regex_match(rate.asString(), RATE_RE) ||
+                DataRate(rate.asString()).GetBitRate() == 0)
+            {
+                Fail(fields.Where("rate"),
+                     "expected a rate above 0, such as \"10Mbps\", got " + Kind(rate));
+            }
+            stream.interval = DataRate(rate.asString()).CalculateBytesTxTime(frames.frameSize);
+            if (!stream.interval.IsStrictlyPositive())
+            {
+                Fail(fields.Where("rate"), "less than 1 ns between two frames");
+            }
+        }
+        else
+        {
+            stream.interval = fields.Duration("interval");
+            if (!stream.interval.IsStrictlyPositive())
+            {
+                Fail(fields.Where("interval"), "must be above 0");
+            }
+        }
+        std::string pattern = fields.String("pattern", "constant");
+        if (pattern != "constant" && pattern != "poisson")
+        {
+            Fail(fields.Where("pattern"), "expected constant or poisson, got " + Quote(pattern));
+        }
+        stream.poisson = pattern == "poisson";
+        if (fields.Has("packets"))
+        {
+            stream.packets = fields.Uint("packets", UINT64_MAX);
+            if (stream.packets == 0)
+            {
+                Fail(fields.Where("packets"), "must be 1 or more");
+            }
+        }
+        stream.start = fields.Has("start") ? fields.Duration("start") : Time(0);
+        stream.stop = fields.Has("stop") ? fields.Duration("stop") : m_stop;
+        if (stream.start >= m_stop)
+        {
+            Fail(fields.Where("start"),
+                 "the simulation stops before, at " + Seconds17(m_stop) + "s");
+        }
+        if (stream.stop <= stream.start)
+        {
+            Fail(fields.Where("stop"), "the stream stops before it starts");
+        }
+        m_streams.push_back(stream);
+    }
+    m_discards.assign(discards.begin(), discards.end());
+}
+
 std::string
 P4Scenario::ResolvePath(const std::string& where, const std::string& path) const
 {
@@ -1953,6 +2582,7 @@ P4Scenario::Build()
     BuildLinks();
     BuildAddresses();
     BuildApplications();
+    BuildStreams();
     BuildOutputs();
 }
 
@@ -2203,6 +2833,58 @@ P4Scenario::BuildApplications()
 }
 
 void
+P4Scenario::BuildStreams()
+{
+    if (m_streams.empty())
+    {
+        return;
+    }
+    // Each host counts the frames of the streams that reach it. The applications
+    // open packet sockets, whose factory each host gets here, before the run
+    PacketSocketHelper packetSockets;
+    for (const auto& host : m_hosts)
+    {
+        if (!host.node->GetObject<PacketSocketFactory>())
+        {
+            packetSockets.Install(host.node);
+        }
+        Ptr<P4TrafficReceiver> receiver = CreateObject<P4TrafficReceiver>();
+        receiver->SetDevice(host.device);
+        host.node->AddApplication(receiver);
+        receiver->SetStartTime(Time(0));
+        receiver->SetStopTime(m_stop);
+        m_receivers.push_back(receiver);
+    }
+    // A sink takes the outer UDP of the frames where no application does: else
+    // the IPv4 of the host would answer each frame with ICMP "port unreachable"
+    for (const auto& [host, port] : m_discards)
+    {
+        PacketSinkHelper sink("ns3::UdpSocketFactory",
+                              InetSocketAddress(Ipv4Address::GetAny(), port));
+        ApplicationContainer apps = sink.Install(m_hosts[host].node);
+        apps.Start(Time(0));
+        apps.Stop(m_stop);
+    }
+    for (uint32_t s = 0; s < m_streams.size(); s++)
+    {
+        const Stream& stream = m_streams[s];
+        const Host& host = m_hosts[FindHost(stream.from)];
+        Ptr<P4TrafficSender> sender = CreateObject<P4TrafficSender>();
+        sender->SetTemplate(stream.frames);
+        sender->SetDevice(host.device);
+        sender->SetAttribute("Interval", TimeValue(stream.interval));
+        sender->SetAttribute("Poisson", BooleanValue(stream.poisson));
+        sender->SetAttribute("MaxPackets", UintegerValue(stream.packets));
+        // Its random values depend only on seed, run and its place in the list
+        sender->AssignStreams(2 * s);
+        host.node->AddApplication(sender);
+        sender->SetStartTime(stream.start);
+        sender->SetStopTime(stream.stop);
+        m_senders.push_back(sender);
+    }
+}
+
+void
 P4Scenario::BuildOutputs()
 {
     namespace fs = std::filesystem;
@@ -2221,6 +2903,7 @@ P4Scenario::BuildOutputs()
     if (m_flows)
     {
         m_flowLog = std::make_unique<P4ScenarioFlowLog>();
+        m_flowLog->streams = !m_streams.empty();
         for (const auto& host : m_hosts)
         {
             Ptr<Ipv4L3Protocol> ipv4 = host.node->GetObject<Ipv4L3Protocol>();
@@ -2338,6 +3021,67 @@ P4Scenario::WriteResults()
              << "\n";
     }
     WriteFile("apps.csv", apps.str());
+
+    if (!m_streams.empty())
+    {
+        m_streamResults.assign(m_streams.size(), StreamResult());
+        for (uint32_t s = 0; s < m_streams.size(); s++)
+        {
+            StreamResult& result = m_streamResults[s];
+            result.txPackets = m_senders[s]->GetSentPackets();
+            result.txBytes = m_senders[s]->GetSentBytes();
+            result.firstTx = m_senders[s]->GetFirstSentNs();
+        }
+        // A stream may reach several hosts: their counts add up
+        for (const auto& receiver : m_receivers)
+        {
+            for (const auto& [id, stats] : receiver->GetStats())
+            {
+                if (id >= m_streamResults.size() || stats.packets == 0)
+                {
+                    continue;
+                }
+                StreamResult& result = m_streamResults[id];
+                result.delayMin =
+                    result.rxPackets ? std::min(result.delayMin, stats.delayMin) : stats.delayMin;
+                result.delayMax =
+                    result.rxPackets ? std::max(result.delayMax, stats.delayMax) : stats.delayMax;
+                result.rxPackets += stats.packets;
+                result.rxBytes += stats.bytes;
+                result.reordered += stats.reordered;
+                result.delaySum += stats.delaySum;
+                result.jitterSum += stats.jitterSum;
+                result.jitterCount += stats.packets - 1;
+                result.lastRx = std::max(result.lastRx, stats.lastRx);
+            }
+        }
+        auto cell = [](bool known, int64_t value) {
+            return known ? std::to_string(value) : std::string();
+        };
+        std::ostringstream streams;
+        streams << "stream,name,from,to,tx_packets,tx_bytes,rx_packets,rx_bytes,lost_packets,"
+                   "reordered_packets,delay_mean_ns,delay_min_ns,delay_max_ns,jitter_mean_ns,"
+                   "first_tx_ns,last_rx_ns\n";
+        for (uint32_t s = 0; s < m_streams.size(); s++)
+        {
+            const Stream& stream = m_streams[s];
+            const StreamResult& result = m_streamResults[s];
+            bool received = result.rxPackets > 0;
+            streams << s << "," << stream.name << "," << stream.from << "," << stream.to << ","
+                    << result.txPackets << "," << result.txBytes << "," << result.rxPackets << ","
+                    << result.rxBytes << ","
+                    << int64_t(result.txPackets) - int64_t(result.rxPackets) << ","
+                    << result.reordered << ","
+                    << cell(received, received ? result.delaySum / int64_t(result.rxPackets) : 0)
+                    << "," << cell(received, result.delayMin) << ","
+                    << cell(received, result.delayMax) << ","
+                    << cell(result.jitterCount > 0,
+                            result.jitterCount ? result.jitterSum / int64_t(result.jitterCount) : 0)
+                    << "," << cell(result.firstTx >= 0, result.firstTx) << ","
+                    << cell(result.lastRx >= 0, result.lastRx) << "\n";
+        }
+        WriteFile("streams.csv", streams.str());
+    }
 
     if (m_flowLog)
     {
@@ -2482,6 +3226,18 @@ const std::vector<P4Scenario::AppResult>&
 P4Scenario::GetAppResults() const
 {
     return m_results;
+}
+
+const std::vector<P4Scenario::Stream>&
+P4Scenario::GetStreams() const
+{
+    return m_streams;
+}
+
+const std::vector<P4Scenario::StreamResult>&
+P4Scenario::GetStreamResults() const
+{
+    return m_streamResults;
 }
 
 const std::vector<std::string>&

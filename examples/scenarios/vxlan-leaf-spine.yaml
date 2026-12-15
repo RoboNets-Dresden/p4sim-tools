@@ -1,0 +1,84 @@
+# VXLAN between the hosts of a leaf-spine network, with the loss and the delay of
+# each stream in streams.csv.
+#
+#   spine1   spine2           each leaf has a link to each spine
+#   leaf1    leaf2
+#   h1 h2    h3 h4            10.0.<leaf>.0/24, gateway 10.0.<leaf>.1
+#
+# The hosts act as VXLAN tunnel endpoints: each stream carries the Ethernet frames of
+# a tenant (its own MAC and IPv4 addresses) in UDP to port 4789. As VXLAN does, the
+# outer UDP source port changes from frame to frame, so the leaves spread the frames
+# of one stream over both spines. Tenants a and b send 120 Mbps together to h3 over
+# its link of 100 Mbps: the queue of leaf2 to h3 fills, and streams.csv shows their
+# loss and delay. Both send at random times (Poisson); tenant c sends at a constant
+# rate to h1, on a path of its own.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/vxlan-leaf-spine.yaml
+
+version: 0
+name: vxlan-leaf-spine
+stop: 3s
+
+topology:
+  type: leaf-spine
+  spines: 2
+  leaves: 2
+  hosts_per_leaf: 2
+  host_links: {rate: 100Mbps, delay: 10us}
+  switch_links: {rate: 1Gbps, delay: 20us}
+routing: ecmp
+
+streams:
+  - name: tenant-a
+    from: h1
+    to: h3
+    rate: 40Mbps
+    pattern: poisson
+    size: 1000
+    start: 1s
+    stop: 2s
+    headers:
+      - ethernet                     # to the gateway, leaf1; the device writes it
+      - ipv4                         # h1 to h3
+      - udp: {src_port: {random: [49152, 65535]}}   # dst_port 4789 before vxlan
+      - vxlan: {vni: 100}
+      - ethernet: {src: "02:00:00:00:01:01", dst: "02:00:00:00:01:02"}
+      - ipv4: {src: 192.168.1.1, dst: 192.168.1.2}
+      - udp: {src_port: 5000, dst_port: 6000}
+
+  - name: tenant-b
+    from: h2
+    to: h3
+    rate: 80Mbps
+    pattern: poisson
+    size: 1000
+    start: 1s
+    stop: 2s
+    headers:
+      - ethernet
+      - ipv4
+      - udp: {src_port: {random: [49152, 65535]}}
+      - vxlan: {vni: 200}
+      - ethernet: {src: "02:00:00:00:02:01", dst: "02:00:00:00:02:02"}
+      - ipv4: {src: 192.168.2.1, dst: 192.168.2.2, dscp: 46}
+      - udp: {src_port: {increment: [5000, 5099]}, dst_port: 6000}
+
+  - name: tenant-c
+    from: h4
+    to: h1
+    rate: 20Mbps
+    size: 500
+    start: 1s
+    stop: 2s
+    headers:
+      - ethernet
+      - ipv4
+      - udp: {src_port: {random: [49152, 65535]}}
+      - vxlan: {vni: 300}
+      - ethernet: {src: "02:00:00:00:03:01", dst: "02:00:00:00:03:02"}
+      - ipv4: {src: 192.168.3.1, dst: 192.168.3.2}
+      - udp: {src_port: 5000, dst_port: 6000}
+
+output:
+  queues: true

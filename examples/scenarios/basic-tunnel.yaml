@@ -1,0 +1,79 @@
+# Streams and the parser of the P4 program: a switch acts on the headers its parser
+# reads, and only on those.
+#
+#   h1 ── port 0 ┐
+#   h2 ── port 1 ┼── s1 (P4sim's basic_tunnel.p4)
+#   h3 ── port 2 ┘
+#
+# The parser of basic_tunnel.p4 reads a header of its own, myTunnel (proto_id and
+# dst_id, 16 bits each), after the EtherType 0xDC, and IPv4 after 0x0800; the switch
+# forwards myTunnel by dst_id and IPv4 by its destination. The streams:
+#
+#   tunnel        myTunnel with dst_id 2 after 0xDC: forwarded to h2 by dst_id,
+#                 although the IPv4 header inside goes to h3
+#   unknown-type  the same header after 0x88b5, which the parser does not know: no
+#                 table applies, the switch sends the frames out of port 0, back to
+#                 h1, whose device drops them; streams.csv shows them all as lost
+#   plain-ipv4    IPv4 to h3, forwarded by its destination
+#
+# queues.csv shows the frames at the three ports of s1.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/basic-tunnel.yaml
+
+version: 0
+name: basic-tunnel
+stop: 3s
+
+switches:
+  - name: s1
+    program: p4sim:examples/p4src/basic_tunnel/basic_tunnel.json
+    flow_table: basic-tunnel/s1.txt
+
+hosts: [h1, h2, h3]
+
+link_defaults: {rate: 1Gbps, delay: 10us}
+links:
+  - {from: h1, to: s1}
+  - {from: h2, to: s1}
+  - {from: h3, to: s1}
+
+streams:
+  - name: tunnel
+    from: h1
+    to: h2                       # the outer Ethernet header goes to h2
+    interval: 1ms
+    packets: 100
+    start: 1s
+    headers:
+      - ethernet: {type: 0xDC}   # the EtherType of myTunnel in basic_tunnel.p4
+      - custom:                  # myTunnel, field by field as the program has it
+          fields:
+            - {name: proto_id, bits: 16, value: 0x0800}
+            - {name: dst_id, bits: 16, value: 2}
+      - ipv4: {dst: 10.0.0.3}
+      - udp: {dst_port: 9}
+
+  - name: unknown-type
+    from: h1
+    to: h2
+    interval: 1ms
+    packets: 100
+    start: 1s
+    headers:
+      - ethernet: {type: 0x88b5}
+      - custom:
+          fields:
+            - {name: proto_id, bits: 16, value: 0x0800}
+            - {name: dst_id, bits: 16, value: 2}
+
+  - name: plain-ipv4
+    from: h1
+    to: h3
+    interval: 1ms
+    packets: 100
+    start: 1s
+    headers: [ethernet, ipv4, {udp: {dst_port: 9}}]
+
+output:
+  queues: true

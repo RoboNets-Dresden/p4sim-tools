@@ -1,0 +1,70 @@
+# Streams of your own headers through a switch that forwards by MAC address: a VLAN
+# tag, then a header of your own after a custom EtherType, at a constant rate and as
+# Poisson traffic.
+#
+#   h1 ── port 0 ┐
+#   h2 ── port 1 ┼── s1 (hello.p4: forwards a frame by its destination MAC address)
+#   h3 ── port 2 ┘
+#
+# hello.p4 reads only the Ethernet header, so any header can follow. Each frame ends
+# with a trailer of 20 bytes (stream, number, time sent), by which the hosts count the
+# frames of each stream: streams.csv has the frames sent and received, the frames
+# lost or out of order, and their delays. pcap of h2 shows the headers in Wireshark.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/custom-headers.yaml
+
+version: 0
+name: custom-headers
+stop: 3s
+
+switches:
+  - name: s1
+    program: p4sim:examples/p4src/hello/hello.json
+    flow_table: p4sim:examples/p4src/hello/flowtable.txt
+
+hosts: [h1, h2, h3]
+
+link_defaults: {rate: 1Gbps, delay: 10us}
+links:
+  - {from: h1, to: s1}
+  - {from: h2, to: s1}
+  - {from: h3, to: s1}
+
+streams:
+  # VLAN 10, priority 0 or 5 in turn, then a header of 4 bytes after EtherType 0x88b5
+  - name: tagged
+    from: h1
+    to: h2
+    rate: 10Mbps
+    size: 256
+    start: 1s
+    stop: 2s
+    headers:
+      - ethernet
+      - vlan: {vid: 10, pcp: {list: [0, 5]}, type: 0x88b5}
+      - custom:
+          fields:
+            - {name: version, bits: 4, value: 1}
+            - {name: flags, bits: 4, value: 0}
+            - {name: flow, bits: 8, value: {list: [1, 2, 3]}}
+            - {name: seq, bits: 16, value: {increment: [0, 65535]}}
+
+  # 1000 frames of 64 bytes at random times, 1 ms apart on average
+  - name: probes
+    from: h3
+    to: h1
+    interval: 1ms
+    pattern: poisson
+    packets: 1000
+    size: 64
+    start: 1s
+    headers:
+      - ethernet: {type: 0x88b6}
+      - custom:
+          fields:
+            - {name: kind, bits: 8, value: 7}
+            - {name: payload, bits: 32, value: {random: [0, 4294967295]}}
+
+output:
+  pcap: [h2]

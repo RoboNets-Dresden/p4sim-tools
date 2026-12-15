@@ -6,7 +6,7 @@ This repository is at an early stage. Its first milestone is "one file, one P4 e
 
 - [x] a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++ ([doc/scenario.md](doc/scenario.md));
 - [x] topologies (line, star, leaf-spine, fat tree) with IPv4 routes, ECMP or single paths, for a reference P4 router ([doc/scenario.md](doc/scenario.md#topology));
-- [ ] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with a receiver that records loss and delay per flow;
+- [x] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with fixed, incrementing and random fields, constant and Poisson rates, and loss, reordering and delay per stream ([doc/scenario.md](doc/scenario.md#streams));
 - [ ] example scenarios with tests on the ns-3 releases that P4sim supports, in CI.
 
 ## A scenario
@@ -70,6 +70,9 @@ routing: ecmp
 | [l3-routers.yaml](examples/scenarios/l3-routers.yaml) | P4sim's example p4-l3-router: three P4 routers, hosts in their own networks with gateways |
 | [leaf-spine.yaml](examples/scenarios/leaf-spine.yaml) | a leaf-spine network from `topology`, with ECMP over both spines |
 | [fat-tree.yaml](examples/scenarios/fat-tree.yaml) | a fat tree with k = 4: delays within an edge switch, a pod, and between pods |
+| [vxlan-leaf-spine.yaml](examples/scenarios/vxlan-leaf-spine.yaml) | VXLAN between the hosts of a leaf-spine network: loss and delay of each tenant's stream |
+| [custom-headers.yaml](examples/scenarios/custom-headers.yaml) | a VLAN tag and headers of your own through `hello.p4`, at a constant rate and as Poisson traffic |
+| [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
 
 ## Install
 
@@ -96,7 +99,7 @@ python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python 
 
 | Folder | Contents |
 |---|---|
-| `model/` | `P4Scenario`: reads, builds and runs a scenario |
+| `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams |
 | `runner/` | the ns-3 program `p4sim-scenario` |
 | `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios |
 | `schema/` | the JSON Schema of the scenario format |

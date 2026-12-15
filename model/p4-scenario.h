@@ -9,6 +9,8 @@
 #ifndef P4_SCENARIO_H
 #define P4_SCENARIO_H
 
+#include "p4-traffic.h"
+
 #include "ns3/application.h"
 #include "ns3/nstime.h"
 #include "ns3/ptr.h"
@@ -134,6 +136,38 @@ class P4Scenario
         int64_t lost{-1};      ///< udp-server: packets lost by their sequence numbers
     };
 
+    /// A stream of frames that a host sends with P4TrafficSender (key streams)
+    struct Stream
+    {
+        std::string name;                 ///< its name
+        std::string from;                 ///< the host that sends it
+        std::string to;                   ///< the host its addresses are for; empty for none
+        std::vector<std::string> headers; ///< the names of its headers, outer first
+        P4TrafficTemplate frames;         ///< its frames
+        Time interval;                    ///< the time between two frames, or its mean
+        bool poisson{false};              ///< exponential times between the frames
+        uint64_t packets{0};              ///< the most frames to send; 0 for no limit
+        Time start;                       ///< when it starts
+        Time stop;                        ///< when it stops
+    };
+
+    /// What a stream sent and what reached the hosts, after Run()
+    struct StreamResult
+    {
+        uint64_t txPackets{0};   ///< frames sent
+        uint64_t txBytes{0};     ///< their bytes, outer Ethernet headers included
+        uint64_t rxPackets{0};   ///< frames that reached a host
+        uint64_t rxBytes{0};     ///< their bytes, outer Ethernet headers included
+        uint64_t reordered{0};   ///< frames that came after a later frame of the stream
+        int64_t delaySum{0};     ///< the sum of their delays, in ns
+        int64_t delayMin{0};     ///< the shortest delay
+        int64_t delayMax{0};     ///< the longest delay
+        int64_t jitterSum{0};    ///< the differences between consecutive delays
+        uint64_t jitterCount{0}; ///< how many differences
+        int64_t firstTx{-1};     ///< when the first frame was sent
+        int64_t lastRx{-1};      ///< when the last frame arrived
+    };
+
     P4Scenario();
     ~P4Scenario();
     P4Scenario(const P4Scenario&) = delete;
@@ -178,8 +212,11 @@ class P4Scenario
     const std::vector<Host>& GetHosts() const;               ///< \return the hosts
     const std::vector<Link>& GetLinks() const;               ///< \return the links
     const std::vector<Application>& GetApplications() const; ///< \return the applications
+    const std::vector<Stream>& GetStreams() const;           ///< \return the streams
     /// \return the result of each application, after Run()
     const std::vector<AppResult>& GetAppResults() const;
+    /// \return the result of each stream, after Run()
+    const std::vector<StreamResult>& GetStreamResults() const;
     /// \return the files that Run() wrote, in the output folder
     const std::vector<std::string>& GetOutputFiles() const;
 
@@ -200,6 +237,7 @@ class P4Scenario
     void ParseLinks(const Json::Value& list, const Json::Value& defaults);
     void ParseApplications(const Json::Value& list);
     void ParseOutput(const Json::Value& output);
+    void ParseStreams(const Json::Value& list);
     void ComputeRoutes();
     std::string ResolvePath(const std::string& where, const std::string& path) const;
     int FindSwitch(const std::string& name) const; ///< \return its index, or -1
@@ -210,6 +248,7 @@ class P4Scenario
     void BuildLinks();
     void BuildAddresses();
     void BuildApplications();
+    void BuildStreams();
     void BuildOutputs();
     void WriteResults();
     void WriteFile(const std::string& name, const std::string& text, bool list = true);
@@ -239,9 +278,15 @@ class P4Scenario
     std::vector<Application> m_apps;                 ///< applications
     std::vector<Ptr<ns3::Application>> m_appObjects; ///< the applications, after Build()
     std::vector<AppResult> m_results;                ///< their results
-    std::vector<std::string> m_outputFiles;          ///< files written
-    bool m_loaded{false};                            ///< Load() succeeded
-    bool m_built{false};                             ///< Build() was called
+    std::vector<Stream> m_streams;                   ///< streams
+    std::vector<StreamResult> m_streamResults;       ///< their results
+    std::vector<Ptr<P4TrafficSender>> m_senders;     ///< their senders, after Build()
+    std::vector<Ptr<P4TrafficReceiver>> m_receivers; ///< the receivers of the hosts
+    /// UDP ports that get the outer UDP of a stream: (host, port), for discarding sinks
+    std::vector<std::pair<uint32_t, uint16_t>> m_discards;
+    std::vector<std::string> m_outputFiles; ///< files written
+    bool m_loaded{false};                   ///< Load() succeeded
+    bool m_built{false};                    ///< Build() was called
 
     std::unique_ptr<P4ScenarioFlowLog> m_flowLog;   ///< output.flows
     std::unique_ptr<P4ScenarioQueueLog> m_queueLog; ///< output.queues
