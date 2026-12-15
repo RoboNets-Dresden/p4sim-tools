@@ -86,10 +86,12 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `seed`, `run` | | the seed and run of ns-3's random numbers (default: 1 and 1) |
 | `static_arp` | | each host knows the MAC addresses of the hosts in its network and of its gateway, so the P4 programs need not handle ARP, as in the p4lang tutorials (default: `true`) |
 | `requires` | | `{p4sim: "2.4"}`: the oldest P4sim that runs the scenario; needs P4sim's version header (`ns3/p4sim-version.h`) |
-| `switches` | required | the switches, at least one |
-| `hosts` | required | the hosts, at least one |
+| `switches` | required without `topology` | the switches, at least one |
+| `hosts` | required without `topology` | the hosts, at least one |
 | `link_defaults` | | `rate`, `delay` and `framing` of the links that do not set them |
-| `links` | required | the links |
+| `links` | required without `topology` | the links |
+| `topology` | | switches, hosts and links of a common shape, in place of `switches`, `hosts` and `links` |
+| `routing` | | `ecmp` or `single-path`: the switches route IPv4 with the program of p4sim-tools (default: `ecmp` with `topology`, else none) |
 | `applications` | | the applications |
 | `parallel` | | a run with several threads |
 | `output` | | the results to write |
@@ -100,11 +102,13 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 |---|---|---|
 | `name` | required | its name; switches and hosts have different names |
 | `arch` | | `v1model` (default), `psa` or `pna` |
-| `program` | required | the compiled P4 program (BMv2 JSON) |
+| `program` | required without `routing` | the compiled P4 program (BMv2 JSON) |
 | `flow_table` | | its flow table: `simple_switch_CLI` commands (default: none) |
 | `attributes` | | more attributes of `ns3::P4SwitchNetDevice`, such as `{QueueBufferSize: 64, PipelineDelay: 500ns}` |
 
 The runner checks each attribute: its name, and its value as ns-3 reads it.
+
+A path that starts with `p4sim:` is in P4sim's folder, one that starts with `tools:` in the folder of p4sim-tools; others are relative to the scenario file.
 
 ### hosts
 
@@ -130,6 +134,41 @@ A host has one link, to a switch.
 | `framing` | | `none` or `ethernet`: preamble, FCS, padding and interframe gap on the wire (default: `link_defaults`, else `none`) |
 
 The links are P4sim's switched-Ethernet links (`SwitchedEthernetChannel`), full duplex. The ports of a switch are numbered from 0 without gaps.
+
+### topology
+
+A topology makes the switches, hosts and links of a common shape, for `routing`. The scenario leaves `switches`, `hosts` and `links` out; the runner writes those it made to `network.json` in the results.
+
+```yaml
+topology: {type: leaf-spine, spines: 2, leaves: 4, hosts_per_leaf: 2}
+```
+
+| `type` | Keys | Switches | Hosts |
+|---|---|---|---|
+| `star` | `hosts` (1 to 253) | `s1` | on ports 0, 1, ..., in `10.0.1.0/24` |
+| `line` | `switches` (1 to 254), `hosts_per_switch` (default 1) | `s1` to `sN`, each linked to the next | of `s<n>` in `10.0.<n>.0/24`, on its first ports; then its port to the switch before it, then to the switch after it |
+| `leaf-spine` | `spines`, `leaves` (1 to 254), `hosts_per_leaf` (1 to 253) | `spine1`, ..., then `leaf1`, ...; each leaf linked to each spine | of `leaf<n>` in `10.0.<n>.0/24`, on its first ports; then its ports to the spines in order; port `n-1` of a spine goes to `leaf<n>` |
+| `fat-tree` | `k`, even, 2 to 62 | `core1` to `core(k/2)²`, `agg1`, ..., `edge1`, ..., by pod: a k-ary fat tree | k/2 on each edge switch; those of edge switch `e` of pod `p` (from 0) in `10.p.e.0/24` |
+
+In a fat tree, edge switch `e` of pod `p` is `edge<p·k/2+e+1>`, with its hosts on ports 0 to k/2-1 and aggregation switch `a` of its pod on port k/2+a; aggregation switch `a` of pod `p` is `agg<p·k/2+a+1>`, with core switch `a·k/2+j+1` on port k/2+j; a core switch has pod `p` on port `p`.
+
+The hosts are `h1`, `h2`, ... in the order of their switches. A host gets the address `.2`, `.3`, ... of the network of its switch and the gateway `.1` with the MAC address of its switch (below).
+
+| Key | Meaning |
+|---|---|
+| `host_links` | `rate`, `delay` and `framing` of the links of the hosts (default: `link_defaults`) |
+| `switch_links` | those of the links between switches (default: `link_defaults`) |
+| `switch_attributes` | `attributes` of each switch |
+
+### routing
+
+With `routing`, the switches run [`p4/ipv4-router`](../p4/ipv4-router/ipv4-router.p4), a v1model IPv4 router, and the runner fills its tables: the switches leave `program` and `flow_table` out. It works with a `topology` and with switches, hosts and links written out.
+
+- A switch forwards to its own hosts by their addresses (`/32`), and to the hosts of other switches by their networks, or by their addresses where hosts of other switches share the network.
+- The routes follow the shortest paths, counted in links between switches. Where there are several next switches, `ecmp` spreads the flows over them by a hash of their addresses, protocol and ports (`ecmp_select` and `ecmp_nhop`); `single-path` takes one of them, chosen by the destination switch, so that the destinations spread over the paths.
+- Switch `i` (from 0, in the order of the switches) has the MAC address `00:00:00:01:HH:LL` with `HHLL` = i+1 in hex. A switch sets the source MAC address of a packet to its own and the destination to that of the next switch or the host, and decreases the TTL; it drops a packet with TTL 1 or less, ARP, and IPv4 that it has no route for. Routing therefore needs `static_arp: true`, the default.
+
+The runner writes the tables to `tables/<switch>.txt` in the results, as `simple_switch_CLI` commands, and the switches load them from there.
 
 ### applications
 
@@ -174,6 +213,8 @@ The runner writes into the output folder:
 | File | Contents |
 |---|---|
 | `scenario.json` | the scenario as it ran (`p4sim_scenario.py run` adds the YAML file as `scenario.yaml`) |
+| `network.json` | with `topology`: the switches, hosts and links it made, in the format of the scenario |
+| `tables/<switch>.txt` | with `routing`: the tables of each switch |
 | `run.json` | the versions of P4sim and ns-3, seed, run, stop time and threads |
 | `apps.csv` | each application: packets and bytes it sent and received, and the packets `udp-server` lost |
 | `flows.csv` | each IPv4 flow between the hosts: packets, loss and delay |

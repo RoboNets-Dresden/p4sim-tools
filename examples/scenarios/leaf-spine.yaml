@@ -1,0 +1,44 @@
+# ECMP in a leaf-spine network: two spines, three leaves, two hosts per leaf.
+#
+#   spine1   spine2           each leaf has a link to each spine
+#   leaf1    leaf2    leaf3
+#   h1 h2    h3 h4    h5 h6     10.0.<leaf>.0/24, gateway 10.0.<leaf>.1
+#
+# The switches run the router of p4sim-tools (p4/ipv4-router); routing fills their
+# tables, and a leaf spreads the flows to another leaf over both spines by a hash of
+# their addresses and ports. Four hosts send 40 Mbps of UDP each to h5 and h6:
+# queues.csv shows the packets in both spines, flows.csv the loss and delay of each
+# flow. tables/ in the results has the tables of the switches, network.json the
+# switches, hosts and links that the topology made.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/leaf-spine.yaml
+
+version: 0
+name: leaf-spine
+stop: 3s
+
+topology:
+  type: leaf-spine
+  spines: 2
+  leaves: 3
+  hosts_per_leaf: 2
+  host_links: {rate: 100Mbps, delay: 10us}
+  switch_links: {rate: 100Mbps, delay: 20us}
+routing: ecmp
+
+applications:
+  - {type: packet-sink, host: h5, port: 5000, protocol: udp}
+  - {type: packet-sink, host: h6, port: 5000, protocol: udp}
+  - {type: onoff, host: h1, to: h5, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+     start: 1s, stop: 2s}
+  - {type: onoff, host: h2, to: h6, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+     start: 1.0001s, stop: 2s}
+  - {type: onoff, host: h3, to: h5, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+     start: 1.0002s, stop: 2s}
+  - {type: onoff, host: h4, to: h6, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+     start: 1.0003s, stop: 2s}
+
+output:
+  flows: true
+  queues: true

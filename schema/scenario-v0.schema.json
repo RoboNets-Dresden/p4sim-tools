@@ -2,10 +2,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/RoboNets-Dresden/p4sim-tools/schema/scenario-v0.schema.json",
   "title": "P4sim scenario, version 0",
-  "description": "A P4sim experiment: switches, hosts, links, applications and results (doc/scenario.md). The runner p4sim-scenario checks more than this schema: names that links and applications use, ports, addresses, and the attributes of the switches.",
+  "description": "A P4sim experiment: switches, hosts, links (or a topology that makes them), applications and results (doc/scenario.md). The runner p4sim-scenario checks more than this schema: names that links and applications use, ports, addresses, and the attributes of the switches.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "stop", "switches", "hosts", "links"],
+  "required": ["version", "stop"],
+  "oneOf": [
+    {"required": ["switches", "hosts", "links"], "not": {"required": ["topology"]}},
+    {"required": ["topology"], "not": {"anyOf": [{"required": ["switches"]}, {"required": ["hosts"]}, {"required": ["links"]}]}}
+  ],
+  "if": {"anyOf": [{"required": ["routing"]}, {"required": ["topology"]}]},
+  "then": {"properties": {"static_arp": {"const": true}, "switches": {"items": {"not": {"anyOf": [{"required": ["program"]}, {"required": ["flow_table"]}]}, "properties": {"arch": {"const": "v1model"}}}}}},
+  "else": {"properties": {"switches": {"items": {"required": ["program"]}}}},
   "properties": {
     "version": {"const": 0, "description": "The version of the scenario format: 0"},
     "name": {"$ref": "#/$defs/name", "description": "The name of the scenario (default: scenario)"},
@@ -22,6 +29,8 @@
       }
     },
     "link_defaults": {"$ref": "#/$defs/linkSettings"},
+    "topology": {"$ref": "#/$defs/topology"},
+    "routing": {"enum": ["ecmp", "single-path"], "description": "Fill the tables of the switches with routes for p4/ipv4-router; the switches leave program and flow_table out (default with topology: ecmp)"},
     "switches": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/switch"}},
     "hosts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/host"}},
     "links": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/link"}},
@@ -71,18 +80,47 @@
     "switch": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "program"],
+      "required": ["name"],
       "properties": {
         "name": {"$ref": "#/$defs/name"},
         "arch": {"enum": ["v1model", "psa", "pna"], "description": "default: v1model"},
-        "program": {"type": "string", "minLength": 1, "description": "The compiled P4 program (BMv2 JSON)"},
+        "program": {"type": "string", "minLength": 1, "description": "The compiled P4 program (BMv2 JSON); required without routing"},
         "flow_table": {"type": "string", "minLength": 1, "description": "Its flow table (simple_switch_CLI commands)"},
-        "attributes": {
-          "type": "object",
-          "description": "More attributes of ns3::P4SwitchNetDevice",
-          "additionalProperties": {"type": ["string", "number", "boolean"]}
-        }
+        "attributes": {"$ref": "#/$defs/switchAttributes"}
       }
+    },
+    "switchAttributes": {
+      "type": "object",
+      "description": "More attributes of ns3::P4SwitchNetDevice",
+      "additionalProperties": {"type": ["string", "number", "boolean"]}
+    },
+    "topology": {
+      "type": "object",
+      "description": "Switches, hosts and links of a common shape, for routing (doc/scenario.md)",
+      "required": ["type"],
+      "properties": {
+        "type": {"enum": ["line", "star", "leaf-spine", "fat-tree"]},
+        "switches": {"type": "integer", "minimum": 1, "maximum": 254, "description": "line: the switches"},
+        "hosts_per_switch": {"type": "integer", "minimum": 1, "maximum": 253, "description": "line: the hosts of each switch (default: 1)"},
+        "hosts": {"type": "integer", "minimum": 1, "maximum": 253, "description": "star: the hosts"},
+        "spines": {"type": "integer", "minimum": 1, "maximum": 254},
+        "leaves": {"type": "integer", "minimum": 1, "maximum": 254},
+        "hosts_per_leaf": {"type": "integer", "minimum": 1, "maximum": 253},
+        "k": {"type": "integer", "minimum": 2, "maximum": 62, "multipleOf": 2, "description": "fat-tree: the ports of each switch"},
+        "host_links": {"$ref": "#/$defs/linkSettings", "description": "The links of the hosts (default: link_defaults)"},
+        "switch_links": {"$ref": "#/$defs/linkSettings", "description": "The links between switches (default: link_defaults)"},
+        "switch_attributes": {"$ref": "#/$defs/switchAttributes"}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "line"}}},
+         "then": {"required": ["switches"], "propertyNames": {"enum": ["type", "host_links", "switch_links", "switch_attributes", "switches", "hosts_per_switch"]}}},
+        {"if": {"properties": {"type": {"const": "star"}}},
+         "then": {"required": ["hosts"], "propertyNames": {"enum": ["type", "host_links", "switch_links", "switch_attributes", "hosts"]}}},
+        {"if": {"properties": {"type": {"const": "leaf-spine"}}},
+         "then": {"required": ["spines", "leaves", "hosts_per_leaf"], "propertyNames": {"enum": ["type", "host_links", "switch_links", "switch_attributes", "spines", "leaves", "hosts_per_leaf"]}}},
+        {"if": {"properties": {"type": {"const": "fat-tree"}}},
+         "then": {"required": ["k"], "propertyNames": {"enum": ["type", "host_links", "switch_links", "switch_attributes", "k"]}}}
+      ]
     },
     "host": {
       "oneOf": [
