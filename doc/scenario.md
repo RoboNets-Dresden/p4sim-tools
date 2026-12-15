@@ -300,6 +300,8 @@ expect: 4 of 5 checks hold
   expect[1] streams.csv where to = h3: lost_packets is 0 in stream 1, expected at least 1
 ```
 
+The example scenarios check what they show this way, and [`test/run-tests.sh`](../test/run-tests.sh) runs them.
+
 ## Results
 
 The runner writes into the output folder:

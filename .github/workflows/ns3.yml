@@ -1,0 +1,95 @@
+# Builds the Docker image of P4sim at the commit P4SIM_REF with ns-3.39, ns-3.49
+# and Unison 3.39 (its multithreaded simulator), adds p4sim-tools to its ns-3 and
+# runs test/ci.sh in it: the build without warnings, the test suite, and the
+# example scenarios with their checks; with Unison also each example with 2
+# threads, which must give the results of the run without threads.
+#
+# The image builds only P4sim's tests and examples (NS3_FILTER=p4sim). Its layers
+# are kept in the GitHub Actions cache, one cache per ns-3: pushes to main and the
+# weekly run store them, and pull requests reuse them, so that a pull request
+# builds only p4sim-tools. A run without the cache, such as the first one or one
+# after a change of P4SIM_REF, builds Thrift, BMv2 and ns-3 as well (about an hour).
+#
+# By hand, the workflow can test another branch, tag or commit of P4sim; such a
+# run stores no cache.
+name: ns-3
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'doc/**'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'doc/**'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      p4sim_ref:
+        description: 'A branch, tag or commit of P4sim instead of P4SIM_REF'
+        required: false
+  # Weekly on main: GitHub removes cache entries unused for 7 days
+  schedule:
+    - cron: '41 4 * * 1'
+
+env:
+  # The P4sim that p4sim-tools is tested with: main after PR #183 (the queue
+  # traces of the switches and the version header)
+  P4SIM_REF: f23c2f91aa0d1b718b21f9019876d0771aa6d111
+
+# A new push to a pull request cancels the run of the push before. Runs on main,
+# weekly and by hand each have their own group and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ns3: ns-3.39
+          - ns3: ns-3.49
+          - ns3: unison-3.39
+            repo: https://github.com/NASA-NJU/UNISON-for-ns-3.git
+            mtp: 'yes'
+    name: test (${{ matrix.ns3 }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: tools
+
+      - uses: actions/checkout@v5
+        with:
+          repository: RoboNets-Dresden/p4sim
+          ref: ${{ inputs.p4sim_ref || env.P4SIM_REF }}
+          path: p4sim
+
+      # BuildKit in a container, which can use the GitHub Actions cache
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build the image of P4sim
+        uses: docker/build-push-action@v7
+        with:
+          context: p4sim
+          build-args: |
+            NS3_VERSION=${{ matrix.ns3 }}
+            NS3_REPO=${{ matrix.repo || 'https://github.com/nsnam/ns-3-dev-git.git' }}
+            NS3_MTP=${{ matrix.mtp || 'no' }}
+            NS3_FILTER=p4sim
+          tags: p4sim:ci
+          load: true
+          cache-from: type=gha,scope=${{ matrix.ns3 }}
+          cache-to: ${{ github.event_name != 'pull_request' && !inputs.p4sim_ref && format('type=gha,mode=max,scope={0}', matrix.ns3) || '' }}
+
+      - name: Build p4sim-tools and run its tests
+        run: docker run --rm -v "$GITHUB_WORKSPACE/tools:/src:ro" p4sim:ci bash /src/test/ci.sh
