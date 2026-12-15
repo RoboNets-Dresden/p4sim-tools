@@ -1421,6 +1421,80 @@ class P4StreamReorderTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * basic_tunnel.p4 acts on the headers that its parser reads, and only on those
+ */
+class P4StreamParserTestCase : public TestCase
+{
+  public:
+    P4StreamParserTestCase()
+        : TestCase("Streams and a parser: a header the parser reads, and one it does not")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        bool queues = P4Scenario::HasQueueTraces();
+        // myTunnel (proto_id, dst_id) after EtherType 0xDC, as basic_tunnel.p4 parses it,
+        // or after 0x88b5, which its parser does not know
+        const std::string tunnel = R"({"custom": {"fields": [
+            {"name": "proto_id", "bits": 16, "value": "0x0800"},
+            {"name": "dst_id", "bits": 16, "value": 2}]}})";
+        std::string json = R"({"version": 0, "name": "parser", "stop": "3s",
+          "switches": [{"name": "s1",
+                        "program": "p4sim:examples/p4src/basic_tunnel/basic_tunnel.json",
+                        "flow_table": "basic-tunnel/s1.txt"}],
+          "hosts": ["h1", "h2", "h3"],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"},
+                    {"from": "h3", "to": "s1"}],
+          "streams": [
+            {"name": "tunnel", "from": "h1", "to": "h2", "interval": "1ms", "packets": 20,
+             "start": "1s", "headers": [{"ethernet": {"type": "0xdc"}}, TUNNEL,
+                                        {"ipv4": {"dst": "10.0.0.3"}}]},
+            {"name": "unknown-type", "from": "h1", "to": "h2", "interval": "1ms",
+             "packets": 20, "start": "1s",
+             "headers": [{"ethernet": {"type": "0x88b5"}}, TUNNEL]},
+            {"name": "plain-ipv4", "from": "h1", "to": "h3", "interval": "1ms", "packets": 20,
+             "start": "1s", "headers": ["ethernet", "ipv4", {"udp": {"dst_port": 9}}]}],
+          "output": {"queues": QUEUES}})";
+        json = Replace(Replace(Replace(json, "TUNNEL", tunnel), "TUNNEL", tunnel),
+                       "QUEUES",
+                       queues ? "true" : "false");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR + "/examples/scenarios");
+        std::string dir = CreateTempDirFilename("streams-parser");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        const auto& results = scenario.GetStreamResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), 3, "three streams");
+        NS_TEST_EXPECT_MSG_EQ(results[0].rxPackets, 20, "tunnel: to h2 by dst_id, not to h3");
+        NS_TEST_EXPECT_MSG_EQ(results[1].txPackets, 20, "unknown-type: sent");
+        NS_TEST_EXPECT_MSG_EQ(results[1].rxPackets, 0, "unknown-type: the parser skips it");
+        NS_TEST_EXPECT_MSG_EQ(results[2].rxPackets, 20, "plain-ipv4: to h3 by its address");
+        NS_TEST_EXPECT_MSG_EQ(ReadCsv(dir + "/flows.csv").size(), 1, "flows.csv: no flows");
+        if (queues)
+        {
+            // Port 0 (back to h1): unknown-type; port 1 (h2): tunnel; port 2 (h3): plain-ipv4
+            auto rows = ReadCsv(dir + "/queues.csv");
+            std::map<std::string, uint32_t> enqueued;
+            for (size_t i = 1; i < rows.size(); i++)
+            {
+                if (rows[i][Column(rows, "event")] == "enqueue")
+                {
+                    enqueued[rows[i][Column(rows, "port")]]++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(enqueued["0"], 20, "port 0: the frames the parser skips");
+            NS_TEST_EXPECT_MSG_EQ(enqueued["1"], 20, "port 1: tunnel");
+            NS_TEST_EXPECT_MSG_EQ(enqueued["2"], 20, "port 2: plain-ipv4");
+        }
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -1442,6 +1516,7 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4StreamSwitchTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4StreamVxlanTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4StreamReorderTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4StreamParserTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 

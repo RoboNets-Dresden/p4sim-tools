@@ -72,6 +72,7 @@ routing: ecmp
 | [fat-tree.yaml](examples/scenarios/fat-tree.yaml) | a fat tree with k = 4: delays within an edge switch, a pod, and between pods |
 | [vxlan-leaf-spine.yaml](examples/scenarios/vxlan-leaf-spine.yaml) | VXLAN between the hosts of a leaf-spine network: loss and delay of each tenant's stream |
 | [custom-headers.yaml](examples/scenarios/custom-headers.yaml) | a VLAN tag and headers of your own through `hello.p4`, at a constant rate and as Poisson traffic |
+| [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
 
 ## Install
 
