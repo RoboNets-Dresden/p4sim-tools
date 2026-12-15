@@ -1,0 +1,62 @@
+# Three P4 routers in a line, the network of P4sim's example p4-l3-router, with
+# its program and flow tables, without C++.
+#
+#   h0 ── port 1 r0 port 0 ── port 0 r1 port 1 ── port 0 r2 port 1 ── h2
+#                                    port 2
+#                                      │
+#                                      h1
+#
+# Each host is in its own network and sends through its gateway, the port of
+# its router. The routers forward by longest prefix match (l3_router.p4) and
+# take 1 off the TTL. Each host sends three UDP echo requests to each other host.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/l3-routers.yaml
+
+version: 0
+name: l3-routers
+stop: 6s
+
+switches:
+  - {name: r0, program: p4sim:examples/p4src/l3_router/l3_router.json,
+     flow_table: p4sim:examples/p4src/l3_router/flowtable_0.txt}
+  - {name: r1, program: p4sim:examples/p4src/l3_router/l3_router.json,
+     flow_table: p4sim:examples/p4src/l3_router/flowtable_1.txt}
+  - {name: r2, program: p4sim:examples/p4src/l3_router/l3_router.json,
+     flow_table: p4sim:examples/p4src/l3_router/flowtable_2.txt}
+
+# The addresses that the flow tables expect. The hosts know the MAC address of
+# their gateway (static ARP), so the routers need not answer ARP.
+hosts:
+  - name: h0
+    ip: 10.0.2.2/24
+    mac: "00:00:00:00:00:06"
+    gateway: {ip: 10.0.2.1, mac: "00:00:00:00:00:05"}
+  - name: h1
+    ip: 10.0.3.2/24
+    mac: "00:00:00:00:00:08"
+    gateway: {ip: 10.0.3.1, mac: "00:00:00:00:00:07"}
+  - name: h2
+    ip: 10.0.4.2/24
+    mac: "00:00:00:00:00:0a"
+    gateway: {ip: 10.0.4.1, mac: "00:00:00:00:00:09"}
+
+# The ports that the flow tables use
+link_defaults: {rate: 100Mbps, delay: 1ms}
+links:
+  - {from: r0, from_port: 0, to: r1, to_port: 0}
+  - {from: r1, from_port: 1, to: r2, to_port: 0}
+  - {from: h0, to: r0, to_port: 1}
+  - {from: h1, to: r1, to_port: 2}
+  - {from: h2, to: r2, to_port: 1}
+
+applications:
+  - {type: udp-echo-server, host: h0, port: 9}
+  - {type: udp-echo-server, host: h1, port: 9}
+  - {type: udp-echo-server, host: h2, port: 9}
+  - {type: udp-echo-client, host: h0, to: h1, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+  - {type: udp-echo-client, host: h0, to: h2, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+  - {type: udp-echo-client, host: h1, to: h0, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+  - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+  - {type: udp-echo-client, host: h2, to: h0, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+  - {type: udp-echo-client, host: h2, to: h1, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}

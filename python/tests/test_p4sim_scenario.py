@@ -1,0 +1,136 @@
+# Copyright (c) 2026 TU Dresden
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Authors: Mingyu Ma <mingyu.ma@tu-dresden.de>
+"""Tests of python/p4sim_scenario.py: python3 -m unittest discover -s python/tests"""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import p4sim_scenario as tool  # noqa: E402
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "scenarios"
+
+try:
+    import yaml  # noqa: F401
+
+    HAVE_YAML = True
+except ImportError:
+    HAVE_YAML = False
+
+try:
+    import jsonschema  # noqa: F401
+
+    HAVE_JSONSCHEMA = True
+except ImportError:
+    HAVE_JSONSCHEMA = False
+
+HELLO = """
+version: 0
+name: t
+stop: 1s
+switches: [{name: s1, program: p.json}]
+hosts: [h1, h2]
+links: [{from: h1, to: s1}, {from: h2, to: s1}]
+"""
+
+
+class TempFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name, text):
+        path = Path(self.tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+
+@unittest.skipUnless(HAVE_YAML, "needs PyYAML")
+class YamlTest(TempFiles):
+    def load(self, text):
+        return tool.load(self.write("s.yaml", text))
+
+    def test_mac_addresses_stay_strings(self):
+        # YAML 1.1 reads 12:34:56 as the number 45296 (base 60)
+        loaded = self.load("a: 12:34:56:78:9a:bc\nb: 10:00:00:00:00:01\nc: 00:00:00:00:00:0a\n")
+        self.assertEqual(loaded, {"a": "12:34:56:78:9a:bc", "b": "10:00:00:00:00:01",
+                                  "c": "00:00:00:00:00:0a"})
+
+    def test_yaml_12_scalars(self):
+        loaded = self.load("a: yes\nb: off\nc: 010\nd: true\ne: 1.5\nf: 10.0.0.1/24\n"
+                           "g: 100us\nh: 2026-12-15\ni: 0x10\nj: null\n")
+        self.assertEqual(loaded, {"a": "yes", "b": "off", "c": 10, "d": True, "e": 1.5,
+                                  "f": "10.0.0.1/24", "g": "100us", "h": "2026-12-15",
+                                  "i": 16, "j": None})
+
+    def test_a_key_twice(self):
+        with self.assertRaisesRegex(tool.ScenarioError, "'stop' is in this mapping twice"):
+            self.load("stop: 1s\nstop: 2s\n")
+
+    def test_convert_keeps_the_scenario(self):
+        path = self.write("s.yaml", HELLO)
+        out = Path(self.tmp.name) / "s.json"
+        self.assertEqual(tool.main(["convert", str(path), "-o", str(out)]), 0)
+        self.assertEqual(json.loads(out.read_text()), tool.load(path))
+        self.assertEqual(tool.load(out), tool.load(path))
+
+
+class JsonTest(TempFiles):
+    def test_a_key_twice(self):
+        path = self.write("s.json", '{"stop": "1s", "stop": "2s"}')
+        with self.assertRaisesRegex(tool.ScenarioError, "not valid JSON: the key 'stop'"):
+            tool.load(path)
+
+
+@unittest.skipUnless(HAVE_YAML and HAVE_JSONSCHEMA, "needs PyYAML and jsonschema")
+class SchemaTest(TempFiles):
+    def check(self, text):
+        return tool.check(tool.load(self.write("s.yaml", text)), "s.yaml")
+
+    def test_the_examples_are_valid(self):
+        examples = sorted(EXAMPLES.glob("*.yaml"))
+        self.assertGreaterEqual(len(examples), 3)
+        for path in examples:
+            with self.subTest(example=path.name):
+                self.assertTrue(tool.check(tool.load(path), path))
+
+    def test_a_minimal_scenario(self):
+        self.assertTrue(self.check(HELLO))
+
+    def test_mistakes(self):
+        cases = [
+            (HELLO + "swithces: []\n", r"'swithces' was unexpected"),
+            (HELLO.replace("stop: 1s", "stop: 1"), r"^s.yaml: stop: 1 is not of type 'string'"),
+            (HELLO.replace("stop: 1s", "stop: 1 s"), r"^s.yaml: stop: '1 s' does not match"),
+            (HELLO.replace("version: 0", "version: 1"), r"^s.yaml: version: 0 was expected"),
+            (HELLO.replace("{from: h2, to: s1}", "{from: h2, to: s1, rate: fast}"),
+             r"^s.yaml: links\[1\].rate: 'fast' does not match"),
+            (HELLO + "applications: [{type: udp-echo-client, host: h1, port: 9}]\n",
+             r"^s.yaml: applications\[0\]: 'to' is a required property"),
+            (HELLO + "applications: [{type: udp-server, host: h1, port: 9, to: h2}]\n",
+             r"^s.yaml: applications\[0\]: 'to' is not one of"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
+
+class FindNs3Test(TempFiles):
+    def test_given_folder(self):
+        self.write("ns3", "")
+        self.assertEqual(tool.find_ns3(self.tmp.name), Path(self.tmp.name).resolve())
+
+    def test_no_ns3(self):
+        with self.assertRaisesRegex(tool.ScenarioError, "cannot find ns-3"):
+            tool.find_ns3(self.tmp.name)
+
+
+if __name__ == "__main__":
+    unittest.main()
