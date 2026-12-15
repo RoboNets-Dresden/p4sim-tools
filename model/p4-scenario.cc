@@ -38,6 +38,7 @@
 #include <iomanip>
 #include <json/json.h>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <tuple>
 
@@ -314,6 +315,27 @@ DefaultMac(uint32_t index)
     return mac.str();
 }
 
+/// The MAC address of switch \p index in the routes: 00:00:00:01:HH:LL with HHLL = index + 1
+std::string
+RouterMac(uint32_t index)
+{
+    std::ostringstream mac;
+    mac << "00:00:00:01:" << std::hex << std::setfill('0') << std::setw(2)
+        << ((index + 1) >> 8 & 0xff) << ":" << std::setw(2) << ((index + 1) & 0xff);
+    return mac.str();
+}
+
+/// \return \p address in dotted decimal
+std::string
+Ipv4Text(uint32_t address)
+{
+    return std::to_string(address >> 24) + "." + std::to_string(address >> 16 & 0xff) + "." +
+           std::to_string(address >> 8 & 0xff) + "." + std::to_string(address & 0xff);
+}
+
+/// The program whose tables routing fills
+const std::string ROUTER_PROGRAM = "tools:p4/ipv4-router/ipv4-router.json";
+
 /// The keys of a mapping in the scenario, checked against the keys it may have
 class Fields
 {
@@ -528,6 +550,27 @@ AttributeText(const std::string& where,
         Fail(where, Quote(text) + " is not a valid value of " + tid.GetName() + "::" + name);
     }
     return text;
+}
+
+/// \return the attributes of P4SwitchNetDevice in \p attributes, a mapping at \p where
+std::vector<std::pair<std::string, std::string>>
+SwitchAttributes(const std::string& where, const Json::Value& attributes)
+{
+    if (!attributes.isObject())
+    {
+        Fail(where, "expected a mapping of attribute names to values, got " + Kind(attributes));
+    }
+    TypeId tid = P4SwitchNetDevice::GetTypeId();
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto& name : attributes.getMemberNames())
+    {
+        if (name == "JsonPath" || name == "FlowTablePath" || name == "P4SwitchArch")
+        {
+            Fail(Key(where, name), "set it with the keys program, flow_table and arch of a switch");
+        }
+        result.emplace_back(name, AttributeText(Key(where, name), tid, name, attributes[name]));
+    }
+    return result;
 }
 
 /// The settings of a link: those of link_defaults, then those of the link
@@ -766,6 +809,8 @@ P4Scenario::Parse(const Json::Value& root)
                 "static_arp",
                 "requires",
                 "link_defaults",
+                "topology",
+                "routing",
                 "switches",
                 "hosts",
                 "links",
@@ -847,14 +892,288 @@ P4Scenario::Parse(const Json::Value& root)
         }
     }
 
-    ParseSwitches(top.Get("switches"));
-    ParseHosts(top.Get("hosts"));
-    ParseLinks(top.Get("links"),
+    if (top.Has("routing"))
+    {
+        m_routing = top.String("routing");
+        if (m_routing != "ecmp" && m_routing != "single-path")
+        {
+            Fail("routing", "expected ecmp or single-path, got " + Quote(m_routing));
+        }
+    }
+
+    // The network: as the scenario has it, or as its topology makes it
+    Json::Value network(Json::objectValue);
+    if (top.Has("topology"))
+    {
+        for (const char* key : {"switches", "hosts", "links"})
+        {
+            if (top.Has(key))
+            {
+                Fail(key, "the topology makes the switches, hosts and links; leave this key out");
+            }
+        }
+        if (m_routing.empty())
+        {
+            m_routing = "ecmp";
+        }
+        network = ExpandTopology(top.Get("topology"));
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "  ";
+        m_network = Json::writeString(writer, network) + "\n";
+    }
+    else
+    {
+        for (const char* key : {"switches", "hosts", "links"})
+        {
+            network[key] = top.Get(key);
+        }
+    }
+    ParseSwitches(network["switches"]);
+    ParseHosts(network["hosts"]);
+    ParseLinks(network["links"],
                top.Has("link_defaults") ? top.Get("link_defaults")
                                         : Json::Value(Json::objectValue));
+    if (!m_routing.empty())
+    {
+        ComputeRoutes();
+    }
     ParseApplications(top.Has("applications") ? top.Get("applications")
                                               : Json::Value(Json::arrayValue));
     ParseOutput(top.Has("output") ? top.Get("output") : Json::Value(Json::objectValue));
+}
+
+Json::Value
+P4Scenario::ExpandTopology(const Json::Value& topology) const
+{
+    // The shapes and their keys
+    static const std::map<std::string, std::vector<std::string>> SHAPES{
+        {"line", {"switches", "hosts_per_switch"}},
+        {"star", {"hosts"}},
+        {"leaf-spine", {"spines", "leaves", "hosts_per_leaf"}},
+        {"fat-tree", {"k"}},
+    };
+    if (!topology.isObject())
+    {
+        Fail("topology", "expected a mapping with the key type, got " + Kind(topology));
+    }
+    if (!topology.isMember("type"))
+    {
+        Fail("topology", "missing key \"type\": line, star, leaf-spine or fat-tree");
+    }
+    const Json::Value& typeValue = topology["type"];
+    auto shape = SHAPES.end();
+    if (typeValue.isString())
+    {
+        shape = SHAPES.find(typeValue.asString());
+    }
+    if (shape == SHAPES.end())
+    {
+        Fail("topology.type",
+             "expected line, star, leaf-spine or fat-tree, got " + Kind(typeValue));
+    }
+    const std::string& type = shape->first;
+    std::vector<std::string> keys{"type", "host_links", "switch_links", "switch_attributes"};
+    keys.insert(keys.end(), shape->second.begin(), shape->second.end());
+    Fields fields(topology, "topology", keys);
+    auto number = [&fields](const std::string& key, uint64_t min, uint64_t max) {
+        uint64_t value = fields.Uint(key, max);
+        if (value < min)
+        {
+            Fail(fields.Where(key), "must be " + std::to_string(min) + " or more");
+        }
+        return uint32_t(value);
+    };
+
+    // The settings of the links and the attributes of the switches, checked here
+    // so that a mistake names its place in the topology
+    Json::Value hostLinks(Json::objectValue);
+    Json::Value switchLinks(Json::objectValue);
+    for (const auto& [key, settings] :
+         {std::pair{"host_links", &hostLinks}, std::pair{"switch_links", &switchLinks}})
+    {
+        if (fields.Has(key))
+        {
+            Link unused;
+            ReadLinkSettings(
+                Fields(fields.Get(key), fields.Where(key), {"rate", "delay", "framing"}),
+                &unused);
+            *settings = fields.Get(key);
+        }
+    }
+    Json::Value attributes(Json::objectValue);
+    if (fields.Has("switch_attributes"))
+    {
+        SwitchAttributes(fields.Where("switch_attributes"), fields.Get("switch_attributes"));
+        attributes = fields.Get("switch_attributes");
+    }
+
+    Json::Value switches(Json::arrayValue);
+    Json::Value hosts(Json::arrayValue);
+    Json::Value links(Json::arrayValue);
+    auto addSwitch = [&](const std::string& name) {
+        Json::Value sw(Json::objectValue);
+        sw["name"] = name;
+        if (!attributes.empty())
+        {
+            sw["attributes"] = attributes;
+        }
+        switches.append(sw);
+    };
+    auto addLink = [&](const std::string& from,
+                       int64_t fromPort,
+                       const std::string& to,
+                       uint32_t toPort,
+                       const Json::Value& settings) {
+        Json::Value link = settings;
+        link["from"] = from;
+        if (fromPort >= 0)
+        {
+            link["from_port"] = Json::UInt64(fromPort);
+        }
+        link["to"] = to;
+        link["to_port"] = toPort;
+        links.append(link);
+    };
+    // The hosts of switch sw, in 10.a.b.0/24 with the gateway 10.a.b.1, on its
+    // ports 0, 1, ...; their names count on over all switches
+    auto addHosts = [&](uint32_t sw, uint32_t a, uint32_t b, uint32_t count) {
+        std::string network = "10." + std::to_string(a) + "." + std::to_string(b) + ".";
+        for (uint32_t j = 0; j < count; j++)
+        {
+            std::string name = "h" + std::to_string(hosts.size() + 1);
+            Json::Value host(Json::objectValue);
+            host["name"] = name;
+            host["ip"] = network + std::to_string(j + 2) + "/24";
+            host["gateway"]["ip"] = network + "1";
+            host["gateway"]["mac"] = RouterMac(sw);
+            hosts.append(host);
+            addLink(name, -1, switches[sw]["name"].asString(), j, hostLinks);
+        }
+    };
+    auto numbered = [](const std::string& prefix, uint32_t index) {
+        return prefix + std::to_string(index + 1);
+    };
+
+    if (type == "star")
+    {
+        // s1 and its hosts h1, h2, ... in 10.0.1.0/24
+        uint32_t count = number("hosts", 1, 253);
+        addSwitch("s1");
+        addHosts(0, 0, 1, count);
+    }
+    else if (type == "line")
+    {
+        // s1 - s2 - ...; the hosts of s<n> in 10.0.<n>.0/24 on its first ports, then
+        // the link to the switch before it, then the link to the switch after it
+        uint32_t count = number("switches", 1, 254);
+        uint32_t each = fields.Has("hosts_per_switch") ? number("hosts_per_switch", 1, 253) : 1;
+        for (uint32_t i = 0; i < count; i++)
+        {
+            addSwitch(numbered("s", i));
+        }
+        for (uint32_t i = 0; i < count; i++)
+        {
+            addHosts(i, 0, i + 1, each);
+        }
+        for (uint32_t i = 0; i + 1 < count; i++)
+        {
+            addLink(numbered("s", i),
+                    each + (i > 0 ? 1 : 0),
+                    numbered("s", i + 1),
+                    each,
+                    switchLinks);
+        }
+    }
+    else if (type == "leaf-spine")
+    {
+        // Every leaf to every spine; the hosts of leaf<n> in 10.0.<n>.0/24 on its
+        // first ports, then its spines in order; port n-1 of a spine to leaf<n>
+        uint32_t spines = number("spines", 1, 254);
+        uint32_t leaves = number("leaves", 1, 254);
+        uint32_t each = number("hosts_per_leaf", 1, 253);
+        for (uint32_t s = 0; s < spines; s++)
+        {
+            addSwitch(numbered("spine", s));
+        }
+        for (uint32_t l = 0; l < leaves; l++)
+        {
+            addSwitch(numbered("leaf", l));
+        }
+        for (uint32_t l = 0; l < leaves; l++)
+        {
+            addHosts(spines + l, 0, l + 1, each);
+        }
+        for (uint32_t l = 0; l < leaves; l++)
+        {
+            for (uint32_t s = 0; s < spines; s++)
+            {
+                addLink(numbered("leaf", l), each + s, numbered("spine", s), l, switchLinks);
+            }
+        }
+    }
+    else // fat-tree
+    {
+        // A k-ary fat tree (Al-Fares et al., 2008): k pods of k/2 edge and k/2
+        // aggregation switches, (k/2)^2 core switches, k/2 hosts per edge switch.
+        // Edge switch e of pod p (from 0): edge<p*k/2+e+1>, hosts in 10.p.e.0/24
+        // on ports 0 to k/2-1, aggregation switch a of its pod on port k/2+a.
+        // Aggregation switch a of pod p: agg<p*k/2+a+1>, edge switch e on port e,
+        // core a*k/2+j on port k/2+j. Core switch c: core<c+1>, pod p on port p.
+        uint32_t k = number("k", 2, 62);
+        if (k % 2 != 0)
+        {
+            Fail(fields.Where("k"), "must be even, got " + std::to_string(k));
+        }
+        uint32_t half = k / 2;
+        for (uint32_t c = 0; c < half * half; c++)
+        {
+            addSwitch(numbered("core", c));
+        }
+        for (uint32_t a = 0; a < k * half; a++)
+        {
+            addSwitch(numbered("agg", a));
+        }
+        for (uint32_t e = 0; e < k * half; e++)
+        {
+            addSwitch(numbered("edge", e));
+        }
+        uint32_t firstEdge = half * half + k * half;
+        for (uint32_t p = 0; p < k; p++)
+        {
+            for (uint32_t e = 0; e < half; e++)
+            {
+                addHosts(firstEdge + p * half + e, p, e, half);
+            }
+        }
+        for (uint32_t p = 0; p < k; p++)
+        {
+            for (uint32_t a = 0; a < half; a++)
+            {
+                for (uint32_t e = 0; e < half; e++)
+                {
+                    addLink(numbered("edge", p * half + e),
+                            half + a,
+                            numbered("agg", p * half + a),
+                            e,
+                            switchLinks);
+                }
+                for (uint32_t j = 0; j < half; j++)
+                {
+                    addLink(numbered("agg", p * half + a),
+                            half + j,
+                            numbered("core", a * half + j),
+                            p,
+                            switchLinks);
+                }
+            }
+        }
+    }
+
+    Json::Value network(Json::objectValue);
+    network["switches"] = switches;
+    network["hosts"] = hosts;
+    network["links"] = links;
+    return network;
 }
 
 void
@@ -864,7 +1183,6 @@ P4Scenario::ParseSwitches(const Json::Value& list)
     {
         Fail("switches", "expected a list of switches, at least one, got " + Kind(list));
     }
-    TypeId tid = P4SwitchNetDevice::GetTypeId();
     for (Json::ArrayIndex i = 0; i < list.size(); i++)
     {
         Fields fields(list[i],
@@ -892,31 +1210,35 @@ P4Scenario::ParseSwitches(const Json::Value& list)
                  "unknown architecture " + Quote(arch) + " (v1model, psa or pna)");
         }
         sw.arch = known->second;
-        sw.program = ResolvePath(fields.Where("program"), fields.String("program"));
-        if (fields.Has("flow_table"))
+        if (!m_routing.empty())
         {
-            sw.flowTable = ResolvePath(fields.Where("flow_table"), fields.String("flow_table"));
+            // routing fills the tables of its own program
+            for (const char* key : {"program", "flow_table"})
+            {
+                if (fields.Has(key))
+                {
+                    Fail(fields.Where(key),
+                         "routing fills the tables of its program (" + ROUTER_PROGRAM +
+                             "); leave program and flow_table out");
+                }
+            }
+            if (sw.arch != P4SWITCH_ARCH_V1MODEL)
+            {
+                Fail(fields.Where("arch"), "the program of routing is a v1model program");
+            }
+            sw.program = ResolvePath("routing", ROUTER_PROGRAM);
+        }
+        else
+        {
+            sw.program = ResolvePath(fields.Where("program"), fields.String("program"));
+            if (fields.Has("flow_table"))
+            {
+                sw.flowTable = ResolvePath(fields.Where("flow_table"), fields.String("flow_table"));
+            }
         }
         if (fields.Has("attributes"))
         {
-            const Json::Value& attributes = fields.Get("attributes");
-            std::string where = fields.Where("attributes");
-            if (!attributes.isObject())
-            {
-                Fail(where,
-                     "expected a mapping of attribute names to values, got " + Kind(attributes));
-            }
-            for (const auto& name : attributes.getMemberNames())
-            {
-                if (name == "JsonPath" || name == "FlowTablePath" || name == "P4SwitchArch")
-                {
-                    Fail(Key(where, name),
-                         "set it with the keys program, flow_table and arch of the switch");
-                }
-                sw.attributes.emplace_back(
-                    name,
-                    AttributeText(Key(where, name), tid, name, attributes[name]));
-            }
+            sw.attributes = SwitchAttributes(fields.Where("attributes"), fields.Get("attributes"));
         }
         m_switchByName[sw.name] = m_switches.size();
         m_switches.push_back(sw);
@@ -1373,15 +1695,187 @@ P4Scenario::ParseOutput(const Json::Value& output)
     }
 }
 
+void
+P4Scenario::ComputeRoutes()
+{
+    const uint32_t count = m_switches.size();
+
+    // The neighbours of each switch, by port, and its hosts
+    struct Hop
+    {
+        int64_t port;      ///< the port of the switch
+        uint32_t neighbor; ///< the switch at the other end
+
+        bool operator<(const Hop& other) const
+        {
+            return std::tie(port, neighbor) < std::tie(other.port, other.neighbor);
+        }
+    };
+
+    std::vector<std::vector<Hop>> hops(count);
+    std::vector<std::vector<std::pair<uint32_t, int64_t>>> local(count); // host, port
+    std::vector<uint32_t> switchOf(m_hosts.size());
+    for (const auto& link : m_links)
+    {
+        int from = FindSwitch(link.from);
+        int to = FindSwitch(link.to);
+        if (from >= 0 && to >= 0)
+        {
+            hops[from].push_back({link.fromPort, uint32_t(to)});
+            hops[to].push_back({link.toPort, uint32_t(from)});
+        }
+        else
+        {
+            uint32_t sw = from >= 0 ? from : to;
+            uint32_t host = FindHost(from >= 0 ? link.to : link.from);
+            local[sw].push_back({host, from >= 0 ? link.fromPort : link.toPort});
+            switchOf[host] = sw;
+        }
+    }
+    for (uint32_t s = 0; s < count; s++)
+    {
+        std::sort(hops[s].begin(), hops[s].end());
+        m_switches[s].routerMac = RouterMac(s);
+    }
+
+    // The prefixes of the hosts of each switch: the network of a host where no
+    // host of another switch is, else the address of the host
+    std::vector<uint32_t> addresses;
+    for (const auto& host : m_hosts)
+    {
+        addresses.push_back(ParseIpv4("", host.ip));
+    }
+    std::vector<std::set<std::pair<uint32_t, uint32_t>>> prefixes(count); // address, length
+    for (uint32_t h = 0; h < m_hosts.size(); h++)
+    {
+        uint32_t mask = PrefixMask(m_hosts[h].prefix);
+        bool alone = true;
+        for (uint32_t other = 0; other < m_hosts.size() && alone; other++)
+        {
+            alone = switchOf[other] == switchOf[h] ||
+                    (addresses[other] & mask) != (addresses[h] & mask);
+        }
+        prefixes[switchOf[h]].insert(alone ? std::pair{addresses[h] & mask, m_hosts[h].prefix}
+                                           : std::pair{addresses[h], 32U});
+    }
+
+    std::vector<std::string> nhops(count);  // ecmp_nhop entries
+    std::vector<std::string> routes(count); // ipv4_lpm entries
+    std::vector<std::map<std::vector<Hop>, uint32_t>> groups(count);
+    auto forward = [this](uint32_t s, const std::string& dstMac, int64_t port) {
+        return m_switches[s].routerMac + " " + dstMac + " " + std::to_string(port) + "\n";
+    };
+
+    // The hosts of each switch, on their ports
+    for (uint32_t s = 0; s < count; s++)
+    {
+        for (const auto& [host, port] : local[s])
+        {
+            routes[s] += "table_add ipv4_lpm forward " + m_hosts[host].ip + "/32 => " +
+                         forward(s, m_hosts[host].mac, port);
+        }
+    }
+
+    // The hosts of the other switches: along the shortest paths, by hops
+    for (uint32_t d = 0; d < count; d++)
+    {
+        if (prefixes[d].empty())
+        {
+            continue;
+        }
+        std::vector<uint32_t> distance(count, UINT32_MAX);
+        std::deque<uint32_t> queue{d};
+        distance[d] = 0;
+        while (!queue.empty())
+        {
+            uint32_t s = queue.front();
+            queue.pop_front();
+            for (const auto& hop : hops[s])
+            {
+                if (distance[hop.neighbor] == UINT32_MAX)
+                {
+                    distance[hop.neighbor] = distance[s] + 1;
+                    queue.push_back(hop.neighbor);
+                }
+            }
+        }
+        for (uint32_t s = 0; s < count; s++)
+        {
+            if (s == d)
+            {
+                continue;
+            }
+            if (distance[s] == UINT32_MAX)
+            {
+                Fail("routing",
+                     "switch " + m_switches[s].name + " has no path to switch " +
+                         m_switches[d].name + " and its hosts");
+            }
+            std::vector<Hop> next;
+            for (const auto& hop : hops[s])
+            {
+                if (distance[hop.neighbor] + 1 == distance[s])
+                {
+                    next.push_back(hop);
+                }
+            }
+            // The action of the prefixes of d at s, and its parameters
+            std::string action;
+            std::string parameters;
+            if (next.size() == 1 || m_routing == "single-path")
+            {
+                // One next hop; with single-path, the destinations take turns
+                const Hop& hop = next[d % next.size()];
+                action = "forward";
+                parameters = forward(s, m_switches[hop.neighbor].routerMac, hop.port);
+            }
+            else
+            {
+                auto [group, added] = groups[s].try_emplace(next, uint32_t(groups[s].size() + 1));
+                if (added)
+                {
+                    for (uint32_t m = 0; m < next.size(); m++)
+                    {
+                        nhops[s] +=
+                            "table_add ecmp_nhop forward " + std::to_string(group->second) + " " +
+                            std::to_string(m) + " => " +
+                            forward(s, m_switches[next[m].neighbor].routerMac, next[m].port);
+                    }
+                }
+                action = "ecmp_select";
+                parameters =
+                    std::to_string(group->second) + " " + std::to_string(next.size()) + "\n";
+            }
+            for (const auto& [address, length] : prefixes[d])
+            {
+                routes[s] += "table_add ipv4_lpm " + action + " " + Ipv4Text(address) + "/" +
+                             std::to_string(length) + " => " + parameters;
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s < count; s++)
+    {
+        m_switches[s].routes = "# The routes of " + m_switches[s].name + " (routing: " + m_routing +
+                               ") for " + ROUTER_PROGRAM + ", made by p4sim-tools\n" + nhops[s] +
+                               routes[s];
+    }
+}
+
 std::string
 P4Scenario::ResolvePath(const std::string& where, const std::string& path) const
 {
     namespace fs = std::filesystem;
     const std::string prefix = "p4sim:";
+    const std::string toolsPrefix = "tools:";
     fs::path resolved;
     if (path.rfind(prefix, 0) == 0)
     {
         resolved = fs::path(GetP4SimDir()) / path.substr(prefix.size());
+    }
+    else if (path.rfind(toolsPrefix, 0) == 0)
+    {
+        resolved = fs::path(GetToolsDir()) / path.substr(toolsPrefix.size());
     }
     else if (fs::path(path).is_absolute())
     {
@@ -1447,11 +1941,39 @@ P4Scenario::Build()
         P4MtpHelper::Enable(m_threads);
     }
 #endif
+    BuildOutputDir();
     BuildNodes();
     BuildLinks();
     BuildAddresses();
     BuildApplications();
     BuildOutputs();
+}
+
+void
+P4Scenario::BuildOutputDir()
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    fs::path tables = fs::path(m_outputDir) / "tables";
+    fs::create_directories(m_routing.empty() ? fs::path(m_outputDir) : tables, error);
+    if (error || !fs::is_directory(m_outputDir))
+    {
+        Fail("output.dir", "cannot create the folder " + m_outputDir + ": " + error.message());
+    }
+    if (!m_network.empty())
+    {
+        WriteFile("network.json", m_network);
+    }
+    if (!m_routing.empty())
+    {
+        // The switches load the tables that routing made from these files
+        for (auto& sw : m_switches)
+        {
+            WriteFile("tables/" + sw.name + ".txt", sw.routes, false);
+            sw.flowTable = (tables / (sw.name + ".txt")).string();
+        }
+        m_outputFiles.push_back("tables/");
+    }
 }
 
 void
@@ -1677,12 +2199,6 @@ void
 P4Scenario::BuildOutputs()
 {
     namespace fs = std::filesystem;
-    std::error_code error;
-    fs::create_directories(m_outputDir, error);
-    if (error || !fs::is_directory(m_outputDir))
-    {
-        Fail("output.dir", "cannot create the folder " + m_outputDir + ": " + error.message());
-    }
     if (!m_pcapHosts.empty())
     {
         SwitchedEthernetHelper ethernet;
@@ -1757,7 +2273,7 @@ P4Scenario::Run()
 }
 
 void
-P4Scenario::WriteFile(const std::string& name, const std::string& text)
+P4Scenario::WriteFile(const std::string& name, const std::string& text, bool list)
 {
     std::string path = (std::filesystem::path(m_outputDir) / name).string();
     std::ofstream out(path);
@@ -1767,7 +2283,10 @@ P4Scenario::WriteFile(const std::string& name, const std::string& text)
     {
         Fail("output.dir", "cannot write " + path);
     }
-    m_outputFiles.push_back(name);
+    if (list)
+    {
+        m_outputFiles.push_back(name);
+    }
 }
 
 void
@@ -1922,6 +2441,12 @@ P4Scenario::GetThreads() const
     return m_threads;
 }
 
+const std::string&
+P4Scenario::GetRouting() const
+{
+    return m_routing;
+}
+
 const std::vector<P4Scenario::Switch>&
 P4Scenario::GetSwitches() const
 {
@@ -1986,6 +2511,27 @@ P4Scenario::HasUnison()
 #else
     return false;
 #endif
+}
+
+std::string
+P4Scenario::GetToolsDir()
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+#ifdef P4SIM_TOOLS_SOURCE_DIR
+    // The folder of this build (CMakeLists.txt passes it to the compiler)
+    if (fs::is_directory(P4SIM_TOOLS_SOURCE_DIR, error))
+    {
+        return P4SIM_TOOLS_SOURCE_DIR;
+    }
+#endif
+    const char* env = std::getenv("P4SIM_TOOLS_DIR");
+    if (env != nullptr && fs::is_directory(env, error))
+    {
+        return env;
+    }
+    Fail("",
+         "cannot find the folder of p4sim-tools (for paths with \"tools:\"); set P4SIM_TOOLS_DIR");
 }
 
 } // namespace ns3

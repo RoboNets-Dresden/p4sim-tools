@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <json/json.h>
 #include <map>
 #include <sstream>
 
@@ -29,7 +30,7 @@ namespace
 {
 
 /// The folder of p4sim-tools, for the flow tables of the examples
-const std::string TOOLS_DIR = P4SIM_TOOLS_DIR;
+const std::string TOOLS_DIR = P4SIM_TOOLS_SOURCE_DIR;
 
 /// The smallest scenario: two hosts on a switch with hello.p4
 const std::string MINIMAL = R"({
@@ -298,6 +299,50 @@ class P4ScenarioMistakesTestCase : public TestCase
             Expect(Replace(m, R"("name": "t")", R"("name": "t", "parallel": {"threads": 2})"),
                    "parallel.threads: needs the multithreaded simulator of Unison");
         }
+
+        // Topologies
+        auto topology = [](const std::string& json) {
+            return R"({"version": 0, "stop": "1s", "topology": )" + json + "}";
+        };
+        Expect(Replace(m,
+                       R"("name": "t")",
+                       R"("name": "t", "topology": {"type": "star", "hosts": 2})"),
+               "switches: the topology makes the switches, hosts and links; leave this key out");
+        Expect(topology(R"({"hosts": 2})"), "topology: missing key \"type\"");
+        Expect(topology(R"({"type": "ring"})"),
+               "topology.type: expected line, star, leaf-spine or fat-tree, got \"ring\"");
+        Expect(topology(R"({"type": "line", "switches": 2, "k": 4})"),
+               "topology: unknown key \"k\"");
+        Expect(topology(R"({"type": "fat-tree", "k": 3})"), "topology.k: must be even, got 3");
+        Expect(topology(R"({"type": "fat-tree", "k": 64})"),
+               "topology.k: 64 is too large (at most 62)");
+        Expect(topology(R"({"type": "leaf-spine", "spines": 0, "leaves": 2, "hosts_per_leaf": 1})"),
+               "topology.spines: must be 1 or more");
+        Expect(topology(R"({"type": "leaf-spine", "spines": 2, "leaves": 2})"),
+               "topology: missing key \"hosts_per_leaf\"");
+        Expect(topology(R"({"type": "star", "hosts": 2, "host_links": {"rate": "fast"}})"),
+               "topology.host_links.rate: expected a rate");
+        Expect(topology(R"({"type": "star", "hosts": 2, "switch_attributes": {"Mtu": "big"}})"),
+               "topology.switch_attributes.Mtu: expected a whole number");
+
+        // Routing
+        const std::string routed = R"({
+          "version": 0, "stop": "1s", "routing": "ecmp",
+          "switches": [{"name": "s1"}, {"name": "s2"}],
+          "hosts": ["h1", "h2"],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s2"}, LINK]
+        })";
+        const std::string joined = Replace(routed, "LINK", R"({"from": "s1", "to": "s2"})");
+        Expect(Replace(joined, R"("ecmp")", R"("ospf")"),
+               "routing: expected ecmp or single-path, got \"ospf\"");
+        Expect(Replace(joined,
+                       R"({"name": "s1"})",
+                       R"({"name": "s1", "program": "p4sim:examples/p4src/hello/hello.json"})"),
+               "switches[0].program: routing fills the tables of its program");
+        Expect(Replace(joined, R"({"name": "s2"})", R"({"name": "s2", "arch": "psa"})"),
+               "switches[1].arch: the program of routing is a v1model program");
+        Expect(Replace(routed, ", LINK", ""),
+               "routing: switch s2 has no path to switch s1 and its hosts");
     }
 };
 
@@ -640,6 +685,405 @@ class P4ScenarioBottleneckTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * The topologies: their switches, hosts, addresses and ports
+ */
+class P4ScenarioTopologyTestCase : public TestCase
+{
+  public:
+    P4ScenarioTopologyTestCase()
+        : TestCase("Topologies: switches, hosts, addresses and ports")
+    {
+    }
+
+  private:
+    /// \return a scenario with this topology, loaded
+    static std::unique_ptr<P4Scenario> Load(const std::string& topology)
+    {
+        auto scenario = std::make_unique<P4Scenario>();
+        scenario->LoadString(R"({"version": 0, "stop": "1s", "topology": )" + topology + "}",
+                             TOOLS_DIR);
+        return scenario;
+    }
+
+    void DoRun() override
+    {
+        // A line of three switches with two hosts each
+        auto line = Load(R"({"type": "line", "switches": 3, "hosts_per_switch": 2})");
+        NS_TEST_EXPECT_MSG_EQ(line->GetSwitches().size(), 3, "line: switches");
+        NS_TEST_EXPECT_MSG_EQ(line->GetHosts().size(), 6, "line: hosts");
+        NS_TEST_EXPECT_MSG_EQ(line->GetLinks().size(), 8, "line: links");
+        NS_TEST_EXPECT_MSG_EQ(line->GetSwitches()[1].ports, 4, "line: s2, two hosts, two switches");
+        const auto& h3 = line->GetHosts()[2];
+        NS_TEST_EXPECT_MSG_EQ(h3.name, "h3", "line: the hosts count on over the switches");
+        NS_TEST_EXPECT_MSG_EQ(h3.ip, "10.0.2.2", "line: the first host of s2");
+        NS_TEST_EXPECT_MSG_EQ(h3.gateway, "10.0.2.1", "line: the gateway of s2");
+        NS_TEST_EXPECT_MSG_EQ(h3.gatewayMac, "00:00:00:01:00:02", "line: the MAC address of s2");
+        NS_TEST_EXPECT_MSG_EQ(line->GetSwitches()[1].routerMac, "00:00:00:01:00:02", "line: s2");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*line, "s1", "s2"), "2 2", "line: s1 to s2");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*line, "s2", "s3"), "3 2", "line: s2 to s3");
+        NS_TEST_EXPECT_MSG_EQ(line->GetRouting(), "ecmp", "line: routing by default");
+        NS_TEST_EXPECT_MSG_NE(
+            line->GetSwitches()[0].program.find("p4/ipv4-router/ipv4-router.json"),
+            std::string::npos,
+            "line: the program of routing");
+
+        // A star
+        auto star = Load(R"({"type": "star", "hosts": 3})");
+        NS_TEST_EXPECT_MSG_EQ(star->GetSwitches().size(), 1, "star: one switch");
+        NS_TEST_EXPECT_MSG_EQ(star->GetSwitches()[0].ports, 3, "star: three hosts");
+        NS_TEST_EXPECT_MSG_EQ(star->GetHosts()[2].ip, "10.0.1.4", "star: h3");
+
+        // Leaf-spine, with the settings of the links and switches
+        auto ls = Load(R"({"type": "leaf-spine", "spines": 2, "leaves": 3, "hosts_per_leaf": 2,
+                           "host_links": {"rate": "1Gbps"},
+                           "switch_links": {"rate": "40Gbps", "delay": "1us"},
+                           "switch_attributes": {"QueueBufferSize": 64}})");
+        const auto& switches = ls->GetSwitches();
+        NS_TEST_ASSERT_MSG_EQ(switches.size(), 5, "leaf-spine: switches");
+        NS_TEST_EXPECT_MSG_EQ(switches[0].name, "spine1", "leaf-spine: the spines first");
+        NS_TEST_EXPECT_MSG_EQ(switches[4].name, "leaf3", "leaf-spine: then the leaves");
+        NS_TEST_EXPECT_MSG_EQ(ls->GetHosts().size(), 6, "leaf-spine: hosts");
+        NS_TEST_EXPECT_MSG_EQ(ls->GetLinks().size(), 12, "leaf-spine: links");
+        NS_TEST_EXPECT_MSG_EQ(switches[2].ports, 4, "leaf-spine: leaf1, two hosts, two spines");
+        NS_TEST_EXPECT_MSG_EQ(switches[0].ports, 3, "leaf-spine: spine1, three leaves");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*ls, "leaf2", "spine2"), "3 1", "leaf-spine: leaf2 to spine2");
+        NS_TEST_EXPECT_MSG_EQ(ls->GetHosts()[2].ip, "10.0.2.2", "leaf-spine: h3 on leaf2");
+        for (const auto& link : ls->GetLinks())
+        {
+            bool fabric = link.from.rfind("leaf", 0) == 0;
+            std::string rate = fabric ? "40Gbps" : "1Gbps";
+            std::string delay = fabric ? "1us" : "0s";
+            NS_TEST_EXPECT_MSG_EQ(link.rate, rate, link.from);
+            NS_TEST_EXPECT_MSG_EQ(link.delay, delay, link.from);
+        }
+        NS_TEST_ASSERT_MSG_EQ(switches[3].attributes.size(), 1, "leaf-spine: switch_attributes");
+        NS_TEST_EXPECT_MSG_EQ(switches[3].attributes[0].first, "QueueBufferSize", "leaf2");
+        NS_TEST_EXPECT_MSG_EQ(switches[3].attributes[0].second, "64", "leaf2");
+
+        // A fat tree, k = 4
+        auto ft = Load(R"({"type": "fat-tree", "k": 4})");
+        NS_TEST_ASSERT_MSG_EQ(ft->GetSwitches().size(), 20, "fat tree: 4 core, 8 agg, 8 edge");
+        NS_TEST_EXPECT_MSG_EQ(ft->GetSwitches()[0].name, "core1", "fat tree: core first");
+        NS_TEST_EXPECT_MSG_EQ(ft->GetSwitches()[4].name, "agg1", "fat tree: then aggregation");
+        NS_TEST_EXPECT_MSG_EQ(ft->GetSwitches()[12].name, "edge1", "fat tree: then edge");
+        NS_TEST_EXPECT_MSG_EQ(ft->GetHosts().size(), 16, "fat tree: hosts");
+        NS_TEST_EXPECT_MSG_EQ(ft->GetLinks().size(), 48, "fat tree: links");
+        for (const auto& sw : ft->GetSwitches())
+        {
+            NS_TEST_EXPECT_MSG_EQ(sw.ports, 4, "fat tree: k ports, " << sw.name);
+        }
+        NS_TEST_EXPECT_MSG_EQ(ft->GetHosts()[15].ip, "10.3.1.3", "fat tree: h16, pod 3, edge 1");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*ft, "edge1", "agg2"), "3 0", "fat tree: edge1 to agg2");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*ft, "agg2", "core3"), "2 0", "fat tree: agg2 to core3");
+        NS_TEST_EXPECT_MSG_EQ(Ports(*ft, "agg8", "core4"), "3 3", "fat tree: agg8 to core4");
+    }
+
+    /// \return the ports of the link between switches \p a and \p b: "<port of a> <port of b>"
+    static std::string Ports(const P4Scenario& scenario, const std::string& a, const std::string& b)
+    {
+        for (const auto& link : scenario.GetLinks())
+        {
+            if (link.from == a && link.to == b)
+            {
+                return std::to_string(link.fromPort) + " " + std::to_string(link.toPort);
+            }
+            if (link.from == b && link.to == a)
+            {
+                return std::to_string(link.toPort) + " " + std::to_string(link.fromPort);
+            }
+        }
+        return "no link";
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * Routing: the tables it makes for the program of routing
+ */
+class P4ScenarioRoutesTestCase : public TestCase
+{
+  public:
+    P4ScenarioRoutesTestCase()
+        : TestCase("Routing: the tables of the switches, with ECMP and with single paths")
+    {
+    }
+
+  private:
+    void Contains(const std::string& routes, const std::string& entry, const std::string& sw)
+    {
+        NS_TEST_EXPECT_MSG_NE(routes.find(entry + "\n"),
+                              std::string::npos,
+                              sw << ": no \"" << entry << "\" in\n"
+                                 << routes);
+    }
+
+    void DoRun() override
+    {
+        // spine1, spine2, leaf1 and leaf2 have the MAC addresses 00:00:00:01:00:01 to :04
+        const std::string ls = R"({"version": 0, "stop": "1s", ROUTING
+          "topology": {"type": "leaf-spine", "spines": 2, "leaves": 2, "hosts_per_leaf": 1}})";
+        P4Scenario ecmp;
+        ecmp.LoadString(Replace(ls, "ROUTING", ""), TOOLS_DIR);
+        const std::string& leaf1 = ecmp.GetSwitches()[2].routes;
+        Contains(leaf1,
+                 "table_add ipv4_lpm forward 10.0.1.2/32 => 00:00:00:01:00:03 00:00:00:00:00:01 0",
+                 "leaf1: its host");
+        Contains(leaf1,
+                 "table_add ecmp_nhop forward 1 0 => 00:00:00:01:00:03 00:00:00:01:00:01 1",
+                 "leaf1: spine1 in group 1");
+        Contains(leaf1,
+                 "table_add ecmp_nhop forward 1 1 => 00:00:00:01:00:03 00:00:00:01:00:02 2",
+                 "leaf1: spine2 in group 1");
+        Contains(leaf1, "table_add ipv4_lpm ecmp_select 10.0.2.0/24 => 1 2", "leaf1: to leaf2");
+        const std::string& spine1 = ecmp.GetSwitches()[0].routes;
+        Contains(spine1,
+                 "table_add ipv4_lpm forward 10.0.1.0/24 => 00:00:00:01:00:01 00:00:00:01:00:03 0",
+                 "spine1: to leaf1");
+        Contains(spine1,
+                 "table_add ipv4_lpm forward 10.0.2.0/24 => 00:00:00:01:00:01 00:00:00:01:00:04 1",
+                 "spine1: to leaf2");
+
+        // Single paths: the destinations take turns among the next hops
+        P4Scenario single;
+        single.LoadString(Replace(ls, "ROUTING", R"("routing": "single-path",)"), TOOLS_DIR);
+        const std::string& leaf1Single = single.GetSwitches()[2].routes;
+        NS_TEST_EXPECT_MSG_EQ(leaf1Single.find("ecmp"), std::string::npos, "single-path: no ECMP");
+        Contains(leaf1Single,
+                 "table_add ipv4_lpm forward 10.0.2.0/24 => 00:00:00:01:00:03 00:00:00:01:00:02 2",
+                 "single-path: leaf2 by spine2");
+
+        // A network of the scenario: hosts of one network on two switches, routed by address
+        P4Scenario own;
+        own.LoadString(R"({"version": 0, "stop": "1s", "routing": "ecmp",
+          "switches": [{"name": "s1"}, {"name": "s2"}],
+          "hosts": ["h1", "h2"],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s2"},
+                    {"from": "s1", "to": "s2"}]})",
+                       TOOLS_DIR);
+        const std::string& s1 = own.GetSwitches()[0].routes;
+        Contains(s1,
+                 "table_add ipv4_lpm forward 10.0.0.1/32 => 00:00:00:01:00:01 00:00:00:00:00:01 0",
+                 "s1: h1");
+        Contains(s1,
+                 "table_add ipv4_lpm forward 10.0.0.2/32 => 00:00:00:01:00:01 00:00:00:01:00:02 1",
+                 "s1: h2, by its address, as h1 is in its network");
+    }
+};
+
+/// \return udp-echo clients for \p pairs (from, to), a millisecond apart so that their
+/// packets do not wait for each other, and udp-echo servers on \p servers
+std::string
+EchoApplications(const std::vector<std::pair<std::string, std::string>>& pairs,
+                 const std::vector<std::string>& servers,
+                 uint32_t packets)
+{
+    std::string apps;
+    for (const auto& host : servers)
+    {
+        apps += R"({"type": "udp-echo-server", "host": ")" + host + R"(", "port": 9},)";
+    }
+    for (size_t i = 0; i < pairs.size(); i++)
+    {
+        apps += R"({"type": "udp-echo-client", "host": ")" + pairs[i].first + R"(", "to": ")" +
+                pairs[i].second + R"(", "port": 9, "packets": )" + std::to_string(packets) +
+                R"(, "interval": "100ms", "start": ")" + std::to_string(1000 + i) + R"(ms"},)";
+    }
+    apps.pop_back();
+    return "[" + apps + "]";
+}
+
+/**
+ * \ingroup p4sim-tools-tests
+ * A leaf-spine network with ECMP, end to end
+ */
+class P4ScenarioLeafSpineTestCase : public TestCase
+{
+  public:
+    P4ScenarioLeafSpineTestCase()
+        : TestCase("Leaf-spine with ECMP: the hosts reach the other leaves over both spines")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // Each host echoes with each host on another leaf
+        std::vector<std::string> hosts;
+        std::vector<std::pair<std::string, std::string>> pairs;
+        for (uint32_t i = 1; i <= 6; i++)
+        {
+            hosts.push_back("h" + std::to_string(i));
+            for (uint32_t j = 1; j <= 6; j++)
+            {
+                if ((i - 1) / 2 != (j - 1) / 2)
+                {
+                    pairs.emplace_back("h" + std::to_string(i), "h" + std::to_string(j));
+                }
+            }
+        }
+        bool queues = P4Scenario::HasQueueTraces();
+        std::string json = R"({"version": 0, "name": "leaf-spine", "stop": "2s",
+          "topology": {"type": "leaf-spine", "spines": 2, "leaves": 3, "hosts_per_leaf": 2},
+          "link_defaults": {"rate": "1Gbps", "delay": "10us"},
+          "applications": APPS,
+          "output": {"queues": QUEUES}})";
+        json = Replace(json, "APPS", EchoApplications(pairs, hosts, 2));
+        json = Replace(json, "QUEUES", queues ? "true" : "false");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        std::string dir = CreateTempDirFilename("leaf-spine");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        const auto& results = scenario.GetAppResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), 6 + 24, "six servers, 24 clients");
+        for (uint32_t i = 6; i < results.size(); i++)
+        {
+            NS_TEST_EXPECT_MSG_EQ(results[i].rxPackets, 2, "client " << i << ": two replies");
+        }
+        auto flows = ReadCsv(dir + "/flows.csv");
+        NS_TEST_EXPECT_MSG_EQ(flows.size(), 1 + 48, "flows.csv: requests and replies");
+        for (size_t i = 1; i < flows.size(); i++)
+        {
+            NS_TEST_EXPECT_MSG_EQ(flows[i][Column(flows, "lost_packets")], "0", "flow " << i);
+        }
+        const auto& files = scenario.GetOutputFiles();
+        for (const char* file : {"network.json", "tables/"})
+        {
+            NS_TEST_EXPECT_MSG_EQ(std::count(files.begin(), files.end(), file), 1, file);
+        }
+        NS_TEST_EXPECT_MSG_EQ(std::filesystem::is_regular_file(dir + "/tables/leaf1.txt"),
+                              true,
+                              "the table of leaf1");
+
+        if (queues)
+        {
+            // ECMP: both spines forward packets
+            auto rows = ReadCsv(dir + "/queues.csv");
+            std::map<std::string, uint32_t> enqueued;
+            for (size_t i = 1; i < rows.size(); i++)
+            {
+                if (rows[i][Column(rows, "event")] == "enqueue")
+                {
+                    enqueued[rows[i][Column(rows, "switch")]]++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT(enqueued["spine1"], 0, "spine1 forwards");
+            NS_TEST_EXPECT_MSG_GT(enqueued["spine2"], 0, "spine2 forwards");
+        }
+
+        // network.json is the network of the scenario: with routing, it makes the same tables
+        Json::Value network;
+        std::ifstream in(dir + "/network.json");
+        in >> network;
+        network["version"] = 0;
+        network["stop"] = "1s";
+        network["routing"] = "ecmp";
+        network["link_defaults"]["rate"] = "1Gbps";
+        P4Scenario again;
+        again.LoadString(Json::writeString(Json::StreamWriterBuilder(), network), TOOLS_DIR);
+        NS_TEST_ASSERT_MSG_EQ(again.GetSwitches().size(), 5, "network.json: switches");
+        for (uint32_t s = 0; s < 5; s++)
+        {
+            NS_TEST_EXPECT_MSG_EQ(again.GetSwitches()[s].routes,
+                                  scenario.GetSwitches()[s].routes,
+                                  "network.json: the routes of " << again.GetSwitches()[s].name);
+        }
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * A line and a fat tree, end to end: the packets take the shortest paths
+ */
+class P4ScenarioPathsTestCase : public TestCase
+{
+  public:
+    P4ScenarioPathsTestCase()
+        : TestCase("Line and fat tree: the packets take the shortest paths")
+    {
+    }
+
+  private:
+    /// \return the mean delay of the flow from host \p from to host \p to in flows.csv
+    static int64_t Delay(const std::vector<std::vector<std::string>>& flows,
+                         const std::string& from,
+                         const std::string& to)
+    {
+        for (size_t i = 1; i < flows.size(); i++)
+        {
+            if (flows[i][Column(flows, "src_host")] == from &&
+                flows[i][Column(flows, "dst_host")] == to)
+            {
+                return std::stoll(flows[i][Column(flows, "delay_mean_ns")]);
+            }
+        }
+        return -1;
+    }
+
+    /// Run a scenario of this topology and applications; \return flows.csv
+    std::vector<std::vector<std::string>> Run(const std::string& name,
+                                              const std::string& topology,
+                                              const std::string& routing,
+                                              const std::string& applications)
+    {
+        std::string json = R"({"version": 0, "name": ")" + name + R"(", "stop": "2s",
+          "routing": ")" + routing +
+                           R"(", "topology": )" + topology + R"(,
+          "link_defaults": {"rate": "1Gbps", "delay": "10us"},
+          "applications": )" +
+                           applications + "}";
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        std::string dir = CreateTempDirFilename(name);
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+        const auto& results = scenario.GetAppResults();
+        for (uint32_t i = 0; i < results.size(); i++)
+        {
+            if (scenario.GetApplications()[i].type == "udp-echo-client")
+            {
+                NS_TEST_EXPECT_MSG_EQ(results[i].rxPackets, 1, name << ": client " << i);
+            }
+        }
+        return ReadCsv(dir + "/flows.csv");
+    }
+
+    void DoRun() override
+    {
+        // A line of three switches, one host each: 4 links from h1 to h3
+        auto line = Run("line",
+                        R"({"type": "line", "switches": 3})",
+                        "single-path",
+                        EchoApplications({{"h1", "h3"}, {"h3", "h2"}}, {"h1", "h2", "h3"}, 1));
+        int64_t lineDelay = Delay(line, "h1", "h3");
+        NS_TEST_EXPECT_MSG_GT(lineDelay, 40000, "line: four links of 10 us");
+        NS_TEST_EXPECT_MSG_LT(lineDelay, 50000, "line: four links of 10 us");
+
+        // A fat tree: 2 links to h2 (its edge), 4 to h3 (its pod), 6 to h5 and h16
+        auto tree = Run("fat-tree",
+                        R"({"type": "fat-tree", "k": 4})",
+                        "ecmp",
+                        EchoApplications({{"h1", "h2"}, {"h1", "h3"}, {"h1", "h5"}, {"h1", "h16"}},
+                                         {"h2", "h3", "h5", "h16"},
+                                         1));
+        int64_t edge = Delay(tree, "h1", "h2");
+        int64_t pod = Delay(tree, "h1", "h3");
+        int64_t core = Delay(tree, "h1", "h5");
+        NS_TEST_EXPECT_MSG_GT(edge, 20000, "fat tree: two links to h2");
+        NS_TEST_EXPECT_MSG_LT(edge, 30000, "fat tree: two links to h2");
+        NS_TEST_EXPECT_MSG_GT(pod, 40000, "fat tree: four links to h3");
+        NS_TEST_EXPECT_MSG_LT(pod, 50000, "fat tree: four links to h3");
+        NS_TEST_EXPECT_MSG_GT(core, 60000, "fat tree: six links to h5");
+        NS_TEST_EXPECT_MSG_LT(core, 70000, "fat tree: six links to h5");
+        NS_TEST_EXPECT_MSG_EQ(Delay(tree, "h1", "h16"), core, "fat tree: six links to h16");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -653,6 +1097,10 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4ScenarioHelloTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioRoutersTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioBottleneckTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioTopologyTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioRoutesTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioLeafSpineTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioPathsTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 

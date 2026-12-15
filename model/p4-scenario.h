@@ -78,6 +78,8 @@ class P4Scenario
         /// further attributes of P4SwitchNetDevice, as text
         std::vector<std::pair<std::string, std::string>> attributes;
         uint32_t ports{0};             ///< its ports, after Load()
+        std::string routerMac;         ///< its MAC address in the routes; empty without routing
+        std::string routes;            ///< the flow table that routing made; empty without it
         Ptr<Node> node;                ///< its node, after Build()
         Ptr<P4SwitchNetDevice> device; ///< its device, after Build()
     };
@@ -167,13 +169,14 @@ class P4Scenario
      */
     void Run();
 
-    const std::string& GetName() const;             ///< \return the name of the scenario
-    const std::string& GetOutputDir() const;        ///< \return the folder of the results
-    Time GetStopTime() const;                       ///< \return when the simulation stops
-    uint32_t GetThreads() const;                    ///< \return parallel.threads, 0 if none
-    const std::vector<Switch>& GetSwitches() const; ///< \return the switches
-    const std::vector<Host>& GetHosts() const;      ///< \return the hosts
-    const std::vector<Link>& GetLinks() const;      ///< \return the links
+    const std::string& GetName() const;      ///< \return the name of the scenario
+    const std::string& GetOutputDir() const; ///< \return the folder of the results
+    Time GetStopTime() const;                ///< \return when the simulation stops
+    uint32_t GetThreads() const;             ///< \return parallel.threads, 0 if none
+    const std::string& GetRouting() const;   ///< \return routing: ecmp, single-path, or empty
+    const std::vector<Switch>& GetSwitches() const;          ///< \return the switches
+    const std::vector<Host>& GetHosts() const;               ///< \return the hosts
+    const std::vector<Link>& GetLinks() const;               ///< \return the links
     const std::vector<Application>& GetApplications() const; ///< \return the applications
     /// \return the result of each application, after Run()
     const std::vector<AppResult>& GetAppResults() const;
@@ -186,25 +189,30 @@ class P4Scenario
     static bool HasQueueTraces();
     /// \return whether this ns-3 has Unison's multithreaded simulator (parallel.threads)
     static bool HasUnison();
+    /// \return the folder of p4sim-tools, where paths that start with "tools:" are
+    static std::string GetToolsDir();
 
   private:
     void Parse(const Json::Value& root);
+    Json::Value ExpandTopology(const Json::Value& topology) const;
     void ParseSwitches(const Json::Value& list);
     void ParseHosts(const Json::Value& list);
     void ParseLinks(const Json::Value& list, const Json::Value& defaults);
     void ParseApplications(const Json::Value& list);
     void ParseOutput(const Json::Value& output);
+    void ComputeRoutes();
     std::string ResolvePath(const std::string& where, const std::string& path) const;
     int FindSwitch(const std::string& name) const; ///< \return its index, or -1
     int FindHost(const std::string& name) const;   ///< \return its index, or -1
 
+    void BuildOutputDir();
     void BuildNodes();
     void BuildLinks();
     void BuildAddresses();
     void BuildApplications();
     void BuildOutputs();
     void WriteResults();
-    void WriteFile(const std::string& name, const std::string& text);
+    void WriteFile(const std::string& name, const std::string& text, bool list = true);
 
     std::string m_name;                   ///< name
     std::string m_text;                   ///< the scenario as read
@@ -220,6 +228,8 @@ class P4Scenario
     std::vector<std::string> m_pcapHosts; ///< output.pcap
     bool m_flows{true};                   ///< output.flows
     bool m_queues{false};                 ///< output.queues
+    std::string m_routing;                ///< routing: ecmp, single-path, or empty
+    std::string m_network;                ///< the network that the topology made, as JSON
 
     std::vector<Switch> m_switches;                  ///< switches
     std::map<std::string, uint32_t> m_switchByName;  ///< switches by name

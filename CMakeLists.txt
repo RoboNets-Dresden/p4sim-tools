@@ -11,6 +11,10 @@ else()
 endif()
 add_compile_definitions(P4SIM_TOOLS_NS3_MINOR=${P4SIM_TOOLS_NS3_MINOR})
 
+# The folder of p4sim-tools, for paths that start with "tools:" (the program of
+# routing) and for the tests, which read the example scenarios
+add_compile_definitions(P4SIM_TOOLS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
 # The runner reads scenarios as JSON with JsonCpp, which P4sim needs as well
 include(FindPkgConfig)
 pkg_check_modules(P4SIM_TOOLS_JSONCPP REQUIRED jsoncpp)
@@ -38,12 +42,6 @@ build_lib(
     ${P4SIM_TOOLS_JSONCPP_LIBRARIES}
   TEST_SOURCES
     test/p4sim-tools-test-suite.cc
-)
-
-# The tests read the example scenarios and flow tables of this folder
-set_source_files_properties(
-  test/p4sim-tools-test-suite.cc
-  PROPERTIES COMPILE_DEFINITIONS "P4SIM_TOOLS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 
 # The runner: ./ns3 run "p4sim-scenario --file=<scenario.json>"
