@@ -1,0 +1,34 @@
+# A fat tree with k = 4: 4 pods of 2 edge and 2 aggregation switches, 4 core
+# switches, 16 hosts. Edge switch e of pod p has the hosts of 10.p.e.0/24.
+#
+#   core1 core2 core3 core4
+#   agg1 agg2 │ agg3 agg4 │ agg5 agg6 │ agg7 agg8      pod 0 to pod 3
+#   edge1 edge2 │ edge3 edge4 │ ...
+#   h1 h2 h3 h4 │ h5 h6 h7 h8 │ ...
+#
+# h1 echoes with a host of its edge switch (h2: 2 links), of its pod (h3: 4 links)
+# and of another pod (h16: 6 links); flows.csv shows the delays grow with the
+# links. routing: ecmp spreads the flows over the equal paths between the pods.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/fat-tree.yaml
+
+version: 0
+name: fat-tree
+stop: 2s
+
+topology: {type: fat-tree, k: 4}
+link_defaults: {rate: 1Gbps, delay: 10us}
+
+applications:
+  - {type: udp-echo-server, host: h2, port: 9}
+  - {type: udp-echo-server, host: h3, port: 9}
+  - {type: udp-echo-server, host: h16, port: 9}
+  - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 5, interval: 100ms, start: 1s}
+  - {type: udp-echo-client, host: h1, to: h3, port: 9, packets: 5, interval: 100ms,
+     start: 1.01s}
+  - {type: udp-echo-client, host: h1, to: h16, port: 9, packets: 5, interval: 100ms,
+     start: 1.02s}
+
+output:
+  flows: true

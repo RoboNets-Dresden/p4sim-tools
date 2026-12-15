@@ -5,7 +5,7 @@ Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3
 This repository is at an early stage. Its first milestone is "one file, one P4 experiment":
 
 - [x] a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++ ([doc/scenario.md](doc/scenario.md));
-- [ ] topology generators (line, star, leaf-spine, fat tree) with IPv4 routes for a reference P4 program;
+- [x] topologies (line, star, leaf-spine, fat tree) with IPv4 routes, ECMP or single paths, for a reference P4 router ([doc/scenario.md](doc/scenario.md#topology));
 - [ ] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with a receiver that records loss and delay per flow;
 - [ ] example scenarios with tests on the ns-3 releases that P4sim supports, in CI.
 
@@ -54,6 +54,13 @@ h2,h1,3,3,0,228
 
 `flows.csv` gives the loss and delay of each flow, `queues.csv` each packet in the queues of the switches. [doc/scenario.md](doc/scenario.md) describes all keys and results.
 
+A scenario can name a shape instead of its switches, hosts and links; the switches then run a reference IPv4 router whose tables the runner fills, with ECMP where there are several shortest paths:
+
+```yaml
+topology: {type: leaf-spine, spines: 2, leaves: 3, hosts_per_leaf: 2}   # h1..h6, 10.0.<leaf>.0/24
+routing: ecmp
+```
+
 ## Examples
 
 | Scenario | What it shows |
@@ -61,6 +68,8 @@ h2,h1,3,3,0,228
 | [hello.yaml](examples/scenarios/hello.yaml) | P4sim's example p4-hello: three hosts on a switch that forwards by MAC address |
 | [two-switches.yaml](examples/scenarios/two-switches.yaml) | a 10 Mbps link between two switches: loss and delay per flow, and the queues of the switches |
 | [l3-routers.yaml](examples/scenarios/l3-routers.yaml) | P4sim's example p4-l3-router: three P4 routers, hosts in their own networks with gateways |
+| [leaf-spine.yaml](examples/scenarios/leaf-spine.yaml) | a leaf-spine network from `topology`, with ECMP over both spines |
+| [fat-tree.yaml](examples/scenarios/fat-tree.yaml) | a fat tree with k = 4: delays within an edge switch, a pod, and between pods |
 
 ## Install
 
@@ -91,6 +100,7 @@ python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python 
 | `runner/` | the ns-3 program `p4sim-scenario` |
 | `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios |
 | `schema/` | the JSON Schema of the scenario format |
+| `p4/` | `ipv4-router`, the P4 program of `routing`, and its BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
 | `examples/scenarios/` | example scenarios |
 | `doc/` | documentation |
 | `test/` | the tests of the module |

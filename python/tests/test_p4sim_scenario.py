@@ -121,6 +121,34 @@ class SchemaTest(TempFiles):
                 with self.assertRaisesRegex(tool.ScenarioError, message):
                     self.check(text)
 
+    def test_topologies(self):
+        for topology in ["{type: line, switches: 3, hosts_per_switch: 2}",
+                         "{type: star, hosts: 4}",
+                         "{type: leaf-spine, spines: 2, leaves: 4, hosts_per_leaf: 2}",
+                         "{type: fat-tree, k: 4, switch_links: {rate: 40Gbps}}"]:
+            with self.subTest(topology=topology):
+                self.assertTrue(self.check(f"version: 0\nstop: 1s\ntopology: {topology}\n"))
+        routed = HELLO.replace("program: p.json", "arch: v1model") + "routing: single-path\n"
+        self.assertTrue(self.check(routed))
+
+    def test_topology_mistakes(self):
+        top = "version: 0\nstop: 1s\n"
+        cases = [
+            (top, r"is not valid under any of the given schemas"),
+            (HELLO + "topology: {type: star, hosts: 2}\n", r"is not valid under any of"),
+            (top + "topology: {type: ring}\n", r"topology.type: 'ring' is not one of"),
+            (top + "topology: {type: fat-tree, k: 5}\n", r"topology.k: 5 is not a multiple of 2"),
+            (top + "topology: {type: leaf-spine, spines: 2, leaves: 2}\n",
+             r"'hosts_per_leaf' is a required property"),
+            (top + "topology: {type: star, hosts: 2, k: 4}\n", r"'k' is not one of"),
+            (HELLO + "routing: ecmp\n", r"switches\[0\]: .* should not be valid"),
+            (HELLO + "routing: ospf\n", r"routing: 'ospf' is not one of"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
 
 class FindNs3Test(TempFiles):
     def test_given_folder(self):
