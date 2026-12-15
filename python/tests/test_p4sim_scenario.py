@@ -6,6 +6,7 @@
 """Tests of python/p4sim_scenario.py: python3 -m unittest discover -s python/tests"""
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import p4sim_scenario as tool  # noqa: E402
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "scenarios"
+ROOT = Path(__file__).resolve().parents[2]
+EXAMPLES = ROOT / "examples" / "scenarios"
 
 try:
     import yaml  # noqa: F401
@@ -190,6 +192,57 @@ class SchemaTest(TempFiles):
                 with self.assertRaisesRegex(tool.ScenarioError, message):
                     self.check(text)
 
+
+    def test_expect(self):
+        expect = ("expect:\n"
+                  "  - {in: apps, where: {type: udp-echo-client}, rx_packets: 3}\n"
+                  "  - {in: flows, lost_packets: 0, delay_mean_ns: {max: 30000}}\n"
+                  "  - {in: streams, where: {name: a, from: h1}, rows: 1}\n"
+                  "  - {in: queues, where: {switch: s1, event: drop, port: 1},\n"
+                  "     rows: {min: 1, max: 10}}\n")
+        self.assertTrue(self.check(HELLO + expect))
+
+    def test_expect_mistakes(self):
+        def expect(text):
+            return HELLO + "expect: [" + text + "]\n"
+        cases = [
+            (expect("{lost: 0}"), r"expect\[0\]: 'in' is a required property"),
+            (expect("{in: logs, rows: 1}"), r"expect\[0\].in: 'logs' is not one of"),
+            (expect("{in: flows, lost: 0}"), r"expect\[0\]: 'lost' is not one of"),
+            (expect("{in: flows, where: {name: a}, rows: 1}"),
+             r"expect\[0\].where: 'name' is not one of"),
+            (expect("{in: flows}"), r"expect\[0\]: .* is not valid under any of"),
+            (expect("{in: flows, where: {src_host: h1}}"),
+             r"expect\[0\]: .* is not valid under any of"),
+            (expect("{in: flows, lost_packets: {least: 1}}"),
+             r"expect\[0\].lost_packets: .*\('least' was unexpected\)"),
+            (expect("{in: flows, rows: -1}"), r"expect\[0\].rows: -1 is less than the minimum of 0"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
+
+class ColumnsTest(unittest.TestCase):
+    """The columns that the schema allows in expect are those that the runner writes"""
+
+    def test_schema_and_runner_agree(self):
+        source = (ROOT / "model" / "p4-scenario.cc").read_text(encoding="utf-8")
+        block = re.search(r"RESULT_COLUMNS\{(.*?)\n\};", source, re.S).group(1)
+        runner = {}
+        for name, literals in re.findall(r'\{"(\w+)",\s*((?:"[^"]*"\s*)+)\}', block):
+            runner[name] = "".join(re.findall(r'"([^"]*)"', literals)).split(",")
+        self.assertEqual(sorted(runner), ["apps", "flows", "queues", "streams"])
+        expect = json.loads(tool.SCHEMA.read_text(encoding="utf-8"))["$defs"]["expect"]
+        self.assertEqual(sorted(expect["properties"]["in"]["enum"]), sorted(runner))
+        for rule in expect["allOf"]:
+            name = rule["if"]["properties"]["in"]["const"]
+            with self.subTest(file=name):
+                then = rule["then"]
+                self.assertEqual(then["properties"]["where"]["propertyNames"]["enum"],
+                                 runner[name])
+                self.assertEqual(then["propertyNames"]["enum"], ["in", "where", "rows"] + runner[name])
 
 class FindNs3Test(TempFiles):
     def test_given_folder(self):

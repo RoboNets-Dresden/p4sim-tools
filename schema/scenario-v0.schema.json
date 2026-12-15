@@ -59,7 +59,8 @@
         "flows": {"type": "boolean", "description": "flows.csv: loss and delay of each flow (default: true; false with parallel.threads)"},
         "queues": {"type": "boolean", "description": "queues.csv: each packet in the queues of the switches (default: false)"}
       }
-    }
+    },
+    "expect": {"type": "array", "items": {"$ref": "#/$defs/expect"}, "description": "Checks of the results after the run; the runner exits with 3 if one does not hold (doc/scenario.md, expect)"}
   },
   "$defs": {
     "name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
@@ -283,6 +284,42 @@
          "then": {"required": ["to", "rate"], "propertyNames": {"enum": ["type", "host", "to", "port", "protocol", "rate", "size", "bytes", "on_time", "off_time", "start", "stop"]}}},
         {"if": {"properties": {"type": {"const": "bulk-send"}}},
          "then": {"required": ["to"], "propertyNames": {"enum": ["type", "host", "to", "port", "size", "bytes", "start", "stop"]}}}
+      ]
+    },
+    "expectRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {"min": {"type": "number"}, "max": {"type": "number"}}
+    },
+    "expect": {
+      "type": "object",
+      "required": ["in"],
+      "description": "A check of a results file: the rows that where picks (default: all) and their number, or the values of their columns",
+      "properties": {
+        "in": {"enum": ["apps", "flows", "streams", "queues"], "description": "apps.csv, flows.csv, streams.csv or queues.csv"},
+        "where": {"type": "object", "minProperties": 1, "additionalProperties": {"type": ["number", "string"]}, "description": "The rows to check: columns and their values"},
+        "rows": {"oneOf": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/expectRange"}], "description": "The number of rows"}
+      },
+      "additionalProperties": {"oneOf": [{"type": "number"}, {"type": "string"}, {"$ref": "#/$defs/expectRange"}], "description": "A column: its value in each row, or {min, max}"},
+      "anyOf": [
+        {"required": ["rows"]},
+        {"required": ["where"], "minProperties": 3},
+        {"not": {"required": ["where"]}, "minProperties": 2}
+      ],
+      "allOf": [
+        {"if": {"required": ["in"], "properties": {"in": {"const": "apps"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "app", "type", "host", "to", "port", "start_ns", "stop_ns", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["app", "type", "host", "to", "port", "start_ns", "stop_ns", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "flows"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "flow", "src_host", "dst_host", "src", "dst", "protocol", "src_port", "dst_port", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost_packets", "delay_mean_ns", "delay_min_ns", "delay_max_ns", "jitter_mean_ns", "first_tx_ns", "last_rx_ns"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["flow", "src_host", "dst_host", "src", "dst", "protocol", "src_port", "dst_port", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost_packets", "delay_mean_ns", "delay_min_ns", "delay_max_ns", "jitter_mean_ns", "first_tx_ns", "last_rx_ns"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "streams"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "stream", "name", "from", "to", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost_packets", "reordered_packets", "delay_mean_ns", "delay_min_ns", "delay_max_ns", "jitter_mean_ns", "first_tx_ns", "last_rx_ns"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["stream", "name", "from", "to", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost_packets", "reordered_packets", "delay_mean_ns", "delay_min_ns", "delay_max_ns", "jitter_mean_ns", "first_tx_ns", "last_rx_ns"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "queues"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]}}}}}
       ]
     }
   }
