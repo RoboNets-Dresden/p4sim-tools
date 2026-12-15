@@ -343,6 +343,11 @@ class P4ScenarioMistakesTestCase : public TestCase
                "switches[1].arch: the program of routing is a v1model program");
         Expect(Replace(routed, ", LINK", ""),
                "routing: switch s2 has no path to switch s1 and its hosts");
+        Expect(Replace(joined, R"("routing": "ecmp")", R"("routing": "ecmp", "static_arp": false)"),
+               "static_arp: routing needs static_arp: true, as the program of routing drops ARP");
+        Expect(R"({"version": 0, "stop": "1s", "static_arp": false,
+                   "topology": {"type": "star", "hosts": 2}})",
+               "static_arp: routing needs static_arp: true");
     }
 };
 

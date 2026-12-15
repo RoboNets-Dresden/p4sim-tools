@@ -928,6 +928,13 @@ P4Scenario::Parse(const Json::Value& root)
             network[key] = top.Get(key);
         }
     }
+    if (!m_routing.empty() && !m_staticArp)
+    {
+        // The hosts would ask for the MAC addresses of their gateways, and the router drops ARP
+        Fail("static_arp",
+             "routing needs static_arp: true, as the program of routing drops ARP (" +
+                 ROUTER_PROGRAM + ")");
+    }
     ParseSwitches(network["switches"]);
     ParseHosts(network["hosts"]);
     ParseLinks(network["links"],

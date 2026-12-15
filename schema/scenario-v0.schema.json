@@ -11,7 +11,7 @@
     {"required": ["topology"], "not": {"anyOf": [{"required": ["switches"]}, {"required": ["hosts"]}, {"required": ["links"]}]}}
   ],
   "if": {"anyOf": [{"required": ["routing"]}, {"required": ["topology"]}]},
-  "then": {"properties": {"switches": {"items": {"not": {"anyOf": [{"required": ["program"]}, {"required": ["flow_table"]}]}, "properties": {"arch": {"const": "v1model"}}}}}},
+  "then": {"properties": {"static_arp": {"const": true}, "switches": {"items": {"not": {"anyOf": [{"required": ["program"]}, {"required": ["flow_table"]}]}, "properties": {"arch": {"const": "v1model"}}}}}},
   "else": {"properties": {"switches": {"items": {"required": ["program"]}}}},
   "properties": {
     "version": {"const": 0, "description": "The version of the scenario format: 0"},

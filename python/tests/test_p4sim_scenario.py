@@ -143,6 +143,8 @@ class SchemaTest(TempFiles):
             (top + "topology: {type: star, hosts: 2, k: 4}\n", r"'k' is not one of"),
             (HELLO + "routing: ecmp\n", r"switches\[0\]: .* should not be valid"),
             (HELLO + "routing: ospf\n", r"routing: 'ospf' is not one of"),
+            (top + "static_arp: false\ntopology: {type: star, hosts: 2}\n",
+             r"static_arp: True was expected"),
         ]
         for text, message in cases:
             with self.subTest(message=message):

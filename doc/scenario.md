@@ -166,7 +166,7 @@ With `routing`, the switches run [`p4/ipv4-router`](../p4/ipv4-router/ipv4-route
 
 - A switch forwards to its own hosts by their addresses (`/32`), and to the hosts of other switches by their networks, or by their addresses where hosts of other switches share the network.
 - The routes follow the shortest paths, counted in links between switches. Where there are several next switches, `ecmp` spreads the flows over them by a hash of their addresses, protocol and ports (`ecmp_select` and `ecmp_nhop`); `single-path` takes one of them, chosen by the destination switch, so that the destinations spread over the paths.
-- Switch `i` (from 0, in the order of the switches) has the MAC address `00:00:00:01:HH:LL` with `HHLL` = i+1 in hex. A switch sets the source MAC address of a packet to its own and the destination to that of the next switch or the host, and decreases the TTL; it drops a packet with TTL 1 or less, ARP, and IPv4 that it has no route for.
+- Switch `i` (from 0, in the order of the switches) has the MAC address `00:00:00:01:HH:LL` with `HHLL` = i+1 in hex. A switch sets the source MAC address of a packet to its own and the destination to that of the next switch or the host, and decreases the TTL; it drops a packet with TTL 1 or less, ARP, and IPv4 that it has no route for. Routing therefore needs `static_arp: true`, the default.
 
 The runner writes the tables to `tables/<switch>.txt` in the results, as `simple_switch_CLI` commands, and the switches load them from there.
 
