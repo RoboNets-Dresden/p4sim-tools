@@ -4,19 +4,96 @@ Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3
 
 This repository is at an early stage. Its first milestone is "one file, one P4 experiment":
 
-- a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++;
-- topology generators (line, star, leaf-spine, fat tree) with IPv4 routes for a reference P4 program;
-- a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with a receiver that records loss and delay per flow;
-- example scenarios, with tests on the ns-3 releases that P4sim supports.
+- [x] a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++ ([doc/scenario.md](doc/scenario.md));
+- [ ] topology generators (line, star, leaf-spine, fat tree) with IPv4 routes for a reference P4 program;
+- [ ] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with a receiver that records loss and delay per flow;
+- [ ] example scenarios with tests on the ns-3 releases that P4sim supports, in CI.
+
+## A scenario
+
+```yaml
+version: 0
+name: hello
+stop: 3s
+
+switches:
+  - name: s1
+    program: p4sim:examples/p4src/hello/hello.json
+    flow_table: p4sim:examples/p4src/hello/flowtable.txt
+
+hosts: [h1, h2, h3]          # 10.0.0.1/24, 00:00:00:00:00:01, ...
+
+links:
+  - {from: h1, to: s1}       # port 0 of s1
+  - {from: h2, to: s1}       # port 1
+  - {from: h3, to: s1}       # port 2
+
+applications:
+  - {type: udp-echo-server, host: h2, port: 9}
+  - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 3, interval: 100ms, start: 1s}
+
+output:
+  pcap: [h1]
+```
+
+```
+$ python3 contrib/p4sim-tools/python/p4sim_scenario.py run --no-build my.yaml
+scenario hello: 1 switches, 3 hosts, 3 links, 2 applications, 3 s (P4sim 2.4.0+dev)
+P4 switch 1 thrift port: 9090
+
+  #  application                       sent  received      lost
+  0  udp-echo-server h2                    -         3         -
+  1  udp-echo-client h1 -> h2              3         3         -
+
+results in p4sim-results/hello: h1.pcap scenario.json run.json apps.csv flows.csv
+$ cut -d, -f2,3,9,11,13,14 p4sim-results/hello/flows.csv
+src_host,dst_host,tx_packets,rx_packets,lost_packets,delay_mean_ns
+h1,h2,3,3,0,228
+h2,h1,3,3,0,228
+```
+
+`flows.csv` gives the loss and delay of each flow, `queues.csv` each packet in the queues of the switches. [doc/scenario.md](doc/scenario.md) describes all keys and results.
+
+## Examples
+
+| Scenario | What it shows |
+|---|---|
+| [hello.yaml](examples/scenarios/hello.yaml) | P4sim's example p4-hello: three hosts on a switch that forwards by MAC address |
+| [two-switches.yaml](examples/scenarios/two-switches.yaml) | a 10 Mbps link between two switches: loss and delay per flow, and the queues of the switches |
+| [l3-routers.yaml](examples/scenarios/l3-routers.yaml) | P4sim's example p4-l3-router: three P4 routers, hosts in their own networks with gateways |
+
+## Install
+
+p4sim-tools is an ns-3 module, like P4sim. Clone it next to P4sim and enable it:
+
+```
+cd ns-3
+git clone https://github.com/RoboNets-Dresden/p4sim-tools.git contrib/p4sim-tools
+./ns3 configure --enable-examples --enable-tests      # or with --enable-modules="p4sim;p4sim-tools"
+./ns3 build p4sim-scenario
+pip install pyyaml jsonschema                         # for YAML files
+```
+
+It needs P4sim on ns-3.39 to 3.49, and JsonCpp, which P4sim needs too. `output.queues` needs a P4sim with the queue traces of the switches; the runner tells when the P4sim is older. `parallel.threads` needs an ns-3 of Unison configured with `--enable-mtp`.
+
+## Tests
+
+```
+./test.py -s p4sim-tools                                  # the runner, in ns-3
+python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python tool
+```
 
 ## Layout
 
-The repository is an ns-3 module, like P4sim: clone it into `contrib/` of an ns-3 tree that has P4sim.
-
-```
-contrib/p4sim/          P4sim
-contrib/p4sim-tools/    this repository
-```
+| Folder | Contents |
+|---|---|
+| `model/` | `P4Scenario`: reads, builds and runs a scenario |
+| `runner/` | the ns-3 program `p4sim-scenario` |
+| `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios |
+| `schema/` | the JSON Schema of the scenario format |
+| `examples/scenarios/` | example scenarios |
+| `doc/` | documentation |
+| `test/` | the tests of the module |
 
 ## License
 
