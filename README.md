@@ -62,6 +62,14 @@ expect:
   - {in: flows, lost_packets: 0, delay_mean_ns: {max: 30000}}
 ```
 
+A scenario can check its results: the runner reads them after the run, says which checks do not hold, and exits with 3 if one does not.
+
+```yaml
+expect:
+  - {in: apps, where: {type: udp-echo-client}, rx_packets: 3}      # every reply comes back
+  - {in: flows, lost_packets: 0, delay_mean_ns: {max: 30000}}
+```
+
 A scenario can name a shape instead of its switches, hosts and links; the switches then run a reference IPv4 router whose tables the runner fills, with ECMP where there are several shortest paths:
 
 ```yaml
@@ -70,6 +78,8 @@ routing: ecmp
 ```
 
 ## Examples
+
+Each example checks what it shows with `expect`.
 
 | Scenario | What it shows |
 |---|---|

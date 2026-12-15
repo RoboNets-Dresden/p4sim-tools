@@ -42,3 +42,10 @@ applications:
 output:
   flows: true
   queues: true
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  - {in: flows, rows: 4, lost_packets: 0}
+  # ECMP: both spines carry packets
+  - {in: queues, where: {switch: spine1, event: enqueue}, rows: {min: 1000}}
+  - {in: queues, where: {switch: spine2, event: enqueue}, rows: {min: 1000}}

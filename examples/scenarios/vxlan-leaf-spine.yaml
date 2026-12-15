@@ -82,3 +82,14 @@ streams:
 
 output:
   queues: true
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # Tenant c has a path of its own: it loses nothing
+  - {in: streams, where: {name: tenant-c}, lost_packets: 0}
+  # Tenants a and b lose frames in the queue of leaf2 to h3 (port 0), and only there
+  - {in: streams, where: {to: h3}, rows: 2, lost_packets: {min: 1}}
+  - {in: queues, where: {event: drop}, switch: leaf2, port: 0}
+  # The leaves spread the frames of each stream over both spines
+  - {in: queues, where: {switch: spine1, event: enqueue}, rows: {min: 1000}}
+  - {in: queues, where: {switch: spine2, event: enqueue}, rows: {min: 1000}}
