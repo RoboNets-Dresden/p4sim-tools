@@ -54,7 +54,7 @@ The runner reads JSON, and runs without Python too:
 | `--out` | the folder of the results (default: `output.dir`) |
 | `--check` | only read and check the file |
 
-It exits with 0 when the scenario ran, 1 for a mistake in the scenario, and 2 for a mistake on the command line. Each mistake is reported with its place in the file, for example:
+It exits with 0 when the scenario ran, 1 for a mistake in the scenario, 2 for a mistake on the command line, and 3 when the scenario ran and a check of [`expect`](#expect) does not hold. Each mistake is reported with its place in the file, for example:
 
 ```
 p4sim-scenario: my.json: links[2].to: no switch or host named "s9"
@@ -96,6 +96,7 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `streams` | | frames of the headers you choose that hosts send, and count where they arrive |
 | `parallel` | | a run with several threads |
 | `output` | | the results to write |
+| `expect` | | checks of the results, after the run |
 
 ### switches
 
@@ -271,6 +272,35 @@ A run with threads gives the results of a run without them, except where events 
 | `pcap` | `true` for a pcap file of each host, or a list of hosts (default: none) |
 | `flows` | `flows.csv` (default: `true`; `false` with `parallel.threads`, as the hosts of all threads would share one table) |
 | `queues` | `queues.csv` (default: `false`); needs a P4sim with the queue traces of the switches |
+
+### expect
+
+Checks of the results, after the run. Each check reads one file of the [results](#results), takes the rows that `where` picks, and checks their number or the values of their columns:
+
+```yaml
+expect:
+  - {in: streams, where: {name: tenant-c}, lost_packets: 0}
+  - {in: streams, where: {to: h3}, rows: 2, lost_packets: {min: 1}}
+  - {in: queues, where: {event: drop}, switch: leaf2, port: 0}
+```
+
+| Key | Meaning |
+|---|---|
+| `in` | `apps`, `flows`, `streams` or `queues`: the file `apps.csv`, `flows.csv`, `streams.csv` or `queues.csv` |
+| `where` | the rows whose columns have these values (default: all rows) |
+| `rows` | the number of these rows |
+| a column of the file | its value in each of these rows |
+
+A value is a number, a text, or a range `{min: ..., max: ...}` with one or both ends; `where` takes numbers and texts. A number matches a cell with that number, a text a cell with that text. An empty cell, such as what a server sent in `apps.csv`, matches no number. A check of a column holds when each of its rows has the value, and does not hold when there are no rows.
+
+The runner checks the keys before the run: the file must be written (`flows` needs `output.flows`, `queues` needs `output.queues: true`, `streams` needs streams), and the columns must be those of the file. After the run, it says how many checks hold and why the others do not, and exits with 3 if one does not hold:
+
+```
+expect: 4 of 5 checks hold
+  expect[1] streams.csv where to = h3: lost_packets is 0 in stream 1, expected at least 1
+```
+
+The example scenarios check what they show this way, and [`test/run-tests.sh`](../test/run-tests.sh) runs them.
 
 ## Results
 

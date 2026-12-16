@@ -77,3 +77,14 @@ streams:
 
 output:
   queues: true
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  - {in: streams, where: {name: tunnel}, rx_packets: 100}
+  - {in: streams, where: {name: unknown-type}, rx_packets: 0}
+  - {in: streams, where: {name: plain-ipv4}, rx_packets: 100}
+  # The frames that the parser does not read leave by port 0, the others by the
+  # ports of h2 and h3
+  - {in: queues, where: {event: enqueue, port: 0}, rows: 100}
+  - {in: queues, where: {event: enqueue, port: 1}, rows: 100}
+  - {in: queues, where: {event: enqueue, port: 2}, rows: 100}

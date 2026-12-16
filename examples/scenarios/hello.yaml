@@ -41,3 +41,8 @@ applications:
 
 output:
   pcap: [h1]
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  - {in: apps, where: {type: udp-echo-client}, rows: 6, rx_packets: 3}   # every reply comes back
+  - {in: flows, rows: 12, lost_packets: 0}   # requests and replies of six pairs

@@ -174,7 +174,8 @@ def find_ns3(given=None):
 
 
 def run(path, ns3=None, out=None, build=True):
-    """Run a scenario file with the runner of ns-3; returns its exit status"""
+    """Run a scenario file with the runner of ns-3; returns its exit status: 0 when
+    the scenario ran, 3 when it ran and a check of its key expect does not hold"""
     scenario = load(path)
     check(scenario, path)
     ns3_dir = find_ns3(ns3)
@@ -189,7 +190,8 @@ def run(path, ns3=None, out=None, build=True):
             command.append("--no-build")
         command += ["--cwd", os.getcwd(), "p4sim-scenario " + " ".join(map(shlex.quote, args))]
         status = subprocess.call(command, cwd=ns3_dir)
-    if status == 0 and isinstance(scenario, dict) and Path(path).suffix != ".json":
+    # 3: the scenario ran, and a check of its key expect does not hold
+    if status in (0, 3) and isinstance(scenario, dict) and Path(path).suffix != ".json":
         # Keep the file as written next to scenario.json, the file as run
         output = scenario.get("output") if isinstance(scenario.get("output"), dict) else {}
         results = Path(out or output.get("dir") or f"p4sim-results/{scenario.get('name', 'scenario')}")

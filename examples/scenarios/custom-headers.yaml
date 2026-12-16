@@ -68,3 +68,8 @@ streams:
 
 output:
   pcap: [h2]
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # hello.p4 forwards every frame, whatever follows the Ethernet header
+  - {in: streams, rows: 2, lost_packets: 0, reordered_packets: 0}

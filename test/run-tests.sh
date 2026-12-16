@@ -1,0 +1,132 @@
+#!/bin/bash
+# Runs the test suite p4sim-tools and every example scenario, whose checks (key
+# expect) decide whether it passes, and prints a summary. Run it from anywhere
+# after ./ns3 build, in the ns-3 that has p4sim-tools in contrib/; the examples
+# need PyYAML. It exits with 1 if anything fails.
+#
+# An example that needs the queue traces of a newer P4sim (output.queues) is
+# skipped with an older one. In an ns-3 of Unison configured with --enable-mtp,
+# each example that passed runs again with 2 threads, without its checks: its
+# apps.csv, streams.csv and queues.csv must have the rows of the run without
+# threads (doc/scenario.md, parallel).
+#
+#   contrib/p4sim-tools/test/run-tests.sh [--keep=DIR]
+#
+# --keep=DIR keeps the results and logs of the runs in DIR (default: a temporary
+# folder, removed at the end).
+
+keep=
+for arg in "$@"; do
+    case "$arg" in
+    --keep=?*) keep=${arg#--keep=} ;;
+    *)
+        echo "Usage: $0 [--keep=DIR]"
+        exit 1
+        ;;
+    esac
+done
+
+cd "$(dirname "$0")/../../.." || exit 1
+tools=contrib/p4sim-tools
+examples=$PWD/$tools/examples/scenarios
+mtp_enabled=$(grep -qs "'ns3-mtp'" .lock-ns3_* && echo 1)
+
+if [ -n "$keep" ]; then
+    mkdir -p "$keep" && out=$(cd "$keep" && pwd) || exit 1
+else
+    out=$(mktemp -d) || exit 1
+    trap 'rm -rf "$out"' EXIT
+fi
+
+passed=0
+failed=()
+skipped=()
+pass() {
+    echo "PASS $1"
+    passed=$((passed + 1))
+}
+fail() {
+    echo "FAIL $1"
+    failed+=("$1")
+}
+skip() {
+    echo "SKIP $1"
+    skipped+=("$1")
+}
+# The end of a log, after a failure
+show() { tail -n 15 "$1" | sed 's/^/    /'; }
+
+# The test suite
+log=$out/suite.log
+if ./test.py --no-build -s p4sim-tools > "$log" 2>&1 < /dev/null && grep -q '1 passed' "$log"; then
+    pass "-s p4sim-tools"
+else
+    fail "-s p4sim-tools"
+    show "$log"
+fi
+
+# The examples with their checks: the runner exits with 3 if one does not hold
+ran=()
+for file in "$examples"/*.yaml; do
+    name=$(basename "$file" .yaml)
+    log=$out/$name.log
+    status=0
+    python3 "$tools/python/p4sim_scenario.py" run --no-build --out "$out/$name" "$file" \
+        > "$log" 2>&1 < /dev/null || status=$?
+    checks=$(grep -o '[0-9]* of [0-9]* checks hold' "$log")
+    if [ $status -eq 0 ]; then
+        pass "example $name (${checks:-no checks})"
+        ran+=("$name")
+    elif grep -q 'this P4sim has no queue traces' "$log"; then
+        skip "example $name (needs the queue traces of a newer P4sim)"
+    else
+        fail "example $name (exit status $status${checks:+, $checks})"
+        show "$log"
+    fi
+done
+
+# With Unison: each example again with 2 threads, which must give the same rows
+if [ -n "$mtp_enabled" ]; then
+    for name in "${ran[@]}"; do
+        json=$out/$name-threads.json
+        log=$out/$name-threads.log
+        python3 - "$examples/$name.yaml" "$json" "$tools/python" <<'EOF' || exit 1
+import sys
+sys.path.insert(0, sys.argv[3])
+import p4sim_scenario as tool
+scenario = tool.load(sys.argv[1])
+scenario["parallel"] = {"threads": 2}
+scenario.setdefault("output", {})["flows"] = False  # flows.csv is not written with threads
+scenario.pop("expect", None)
+open(sys.argv[2], "w", encoding="utf-8").write(tool.to_json(scenario))
+EOF
+        args="--file=$json --base=$examples --out=$out/$name-threads"
+        if ! ./ns3 run --no-build "p4sim-scenario $args" > "$log" 2>&1 < /dev/null; then
+            fail "example $name with 2 threads (does not run)"
+            show "$log"
+            continue
+        fi
+        compared=()
+        differ=()
+        for csv in apps.csv streams.csv queues.csv; do
+            serial=$out/$name/$csv
+            threads=$out/$name-threads/$csv
+            [ -f "$serial" ] || continue
+            # Events at the same time may come in another order (doc/scenario.md)
+            if cmp -s "$serial" "$threads" || cmp -s <(sort "$serial") <(sort "$threads"); then
+                compared+=("$csv")
+            else
+                differ+=("$csv")
+            fi
+        done
+        if [ ${#differ[@]} -eq 0 ]; then
+            pass "example $name with 2 threads (${compared[*]} as without threads)"
+        else
+            fail "example $name with 2 threads (${differ[*]} differ from the run without threads)"
+        fi
+    done
+fi
+
+echo
+echo "$passed passed, ${#skipped[@]} skipped, ${#failed[@]} failed"
+[ ${#failed[@]} -eq 0 ]

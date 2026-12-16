@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -40,6 +41,7 @@
 #include <iomanip>
 #include <iterator>
 #include <json/json.h>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -339,6 +341,69 @@ Ipv4Text(uint32_t address)
 
 /// The program whose tables routing fills
 const std::string ROUTER_PROGRAM = "tools:p4/ipv4-router/ipv4-router.json";
+
+/// The results that expect checks: the header line of each CSV file
+const std::map<std::string, std::string> RESULT_COLUMNS{
+    {"apps", "app,type,host,to,port,start_ns,stop_ns,tx_packets,tx_bytes,rx_packets,rx_bytes,lost"},
+    {"flows",
+     "flow,src_host,dst_host,src,dst,protocol,src_port,dst_port,tx_packets,tx_bytes,rx_packets,"
+     "rx_bytes,lost_packets,delay_mean_ns,delay_min_ns,delay_max_ns,jitter_mean_ns,first_tx_ns,"
+     "last_rx_ns"},
+    {"streams",
+     "stream,name,from,to,tx_packets,tx_bytes,rx_packets,rx_bytes,lost_packets,reordered_packets,"
+     "delay_mean_ns,delay_min_ns,delay_max_ns,jitter_mean_ns,first_tx_ns,last_rx_ns"},
+    {"queues",
+     "time_ns,switch,event,port,queue,bytes,queue_depth,port_backlog,sojourn_ns,packet,copy"},
+};
+
+/// \return the cells of a line of a results file; no cell has a comma
+std::vector<std::string>
+SplitCsv(const std::string& line)
+{
+    std::vector<std::string> cells(1);
+    for (char c : line)
+    {
+        if (c == ',')
+        {
+            cells.emplace_back();
+        }
+        else if (c != '\r')
+        {
+            cells.back() += c;
+        }
+    }
+    return cells;
+}
+
+/// \return \p number as the message of a check gives it: 967, 0.5
+std::string
+NumberText(double number)
+{
+    if (std::trunc(number) == number && std::fabs(number) < 1e15)
+    {
+        return std::to_string(int64_t(number));
+    }
+    std::ostringstream text;
+    text << std::setprecision(15) << number;
+    return text.str();
+}
+
+/// \return the number in \p cell, if it is one
+std::optional<double>
+CellNumber(const std::string& cell)
+{
+    if (cell.empty())
+    {
+        return std::nullopt;
+    }
+    char* end = nullptr;
+    double number = std::strtod(cell.c_str(), &end);
+    if (*end != '\0')
+    {
+        return std::nullopt;
+    }
+    return number;
+}
 
 /// The keys of a mapping in the scenario, checked against the keys it may have
 class Fields
@@ -1012,7 +1077,8 @@ P4Scenario::Parse(const Json::Value& root)
                 "applications",
                 "streams",
                 "parallel",
-                "output"});
+                "output",
+                "expect"});
     const Json::Value& version = top.Get("version");
     if (!version.isIntegral() || !version.isUInt() || version.asUInt() != 0)
     {
@@ -1144,6 +1210,7 @@ P4Scenario::Parse(const Json::Value& root)
                                               : Json::Value(Json::arrayValue));
     ParseStreams(top.Has("streams") ? top.Get("streams") : Json::Value(Json::arrayValue));
     ParseOutput(top.Has("output") ? top.Get("output") : Json::Value(Json::objectValue));
+    ParseExpect(top.Has("expect") ? top.Get("expect") : Json::Value(Json::arrayValue));
 }
 
 Json::Value
@@ -1896,6 +1963,173 @@ P4Scenario::ParseOutput(const Json::Value& output)
         Fail(fields.Where("queues"),
              "this P4sim has no queue traces (QueueEnqueue, QueueDequeue and QueueDrop of "
              "P4SwitchNetDevice)");
+    }
+}
+
+void
+P4Scenario::ParseExpect(const Json::Value& list)
+{
+    if (!list.isArray())
+    {
+        Fail("expect", "expected a list of checks, got " + Kind(list));
+    }
+    // A number or a text, or {min, max} for a range where \p range allows it
+    auto parseValue = [](const std::string& where,
+                         const std::string& column,
+                         const Json::Value& value,
+                         bool text,
+                         bool range,
+                         const std::string& expected) {
+        ExpectValue result;
+        result.column = column;
+        if (text && value.isString())
+        {
+            result.isText = true;
+            result.text = value.asString();
+        }
+        else if (value.isNumeric())
+        {
+            result.min = result.max = value.asDouble();
+            result.hasMin = result.hasMax = true;
+            result.text = NumberText(result.min);
+        }
+        else if (range && value.isObject())
+        {
+            Fields bounds(value, where, {"min", "max"});
+            for (const char* key : {"min", "max"})
+            {
+                if (bounds.Has(key) && !bounds.Get(key).isNumeric())
+                {
+                    Fail(bounds.Where(key), "expected a number, got " + Kind(bounds.Get(key)));
+                }
+            }
+            result.hasMin = bounds.Has("min");
+            result.hasMax = bounds.Has("max");
+            if (!result.hasMin && !result.hasMax)
+            {
+                Fail(where, "give min, max or both");
+            }
+            result.min = result.hasMin ? bounds.Get("min").asDouble() : 0;
+            result.max = result.hasMax ? bounds.Get("max").asDouble() : 0;
+            if (result.hasMin && result.hasMax && result.min > result.max)
+            {
+                Fail(where, "min is above max");
+            }
+            result.text = result.hasMin && result.hasMax ? "between " + NumberText(result.min) +
+                                                               " and " + NumberText(result.max)
+                          : result.hasMin ? "at least " + NumberText(result.min)
+                                          : "at most " + NumberText(result.max);
+        }
+        else
+        {
+            Fail(where, "expected " + expected + ", got " + Kind(value));
+        }
+        return result;
+    };
+
+    for (Json::ArrayIndex i = 0; i < list.size(); i++)
+    {
+        std::string where = Item("expect", i);
+        const Json::Value& item = list[i];
+        if (!item.isObject())
+        {
+            Fail(where, "expected a mapping, got " + Kind(item));
+        }
+        if (!item.isMember("in"))
+        {
+            Fail(where, "missing key \"in\": apps, flows, streams or queues");
+        }
+        const Json::Value& in = item["in"];
+        auto file = in.isString() ? RESULT_COLUMNS.find(in.asString()) : RESULT_COLUMNS.end();
+        if (file == RESULT_COLUMNS.end())
+        {
+            Fail(Key(where, "in"), "expected apps, flows, streams or queues, got " + Kind(in));
+        }
+        // The file must be written
+        if (file->first == "flows" && !m_flows)
+        {
+            Fail(Key(where, "in"), "flows.csv is not written: output.flows is false");
+        }
+        if (file->first == "streams" && m_streams.empty())
+        {
+            Fail(Key(where, "in"), "streams.csv is written only for streams");
+        }
+        if (file->first == "queues" && !m_queues)
+        {
+            Fail(Key(where, "in"), "queues.csv is written only with output.queues: true");
+        }
+        std::vector<std::string> columns = SplitCsv(file->second);
+        auto isColumn = [&columns](const std::string& name) {
+            return std::find(columns.begin(), columns.end(), name) != columns.end();
+        };
+
+        Expect expect;
+        expect.file = file->first;
+        expect.what = where + " " + file->first + ".csv";
+        if (item.isMember("where"))
+        {
+            std::string at = Key(where, "where");
+            const Json::Value& select = item["where"];
+            if (!select.isObject())
+            {
+                Fail(at, "expected a mapping of columns and their values, got " + Kind(select));
+            }
+            if (select.empty())
+            {
+                Fail(at, "give a column and its value, or leave where out for all rows");
+            }
+            std::vector<std::string> parts;
+            for (const auto& column : select.getMemberNames())
+            {
+                if (!isColumn(column))
+                {
+                    Fail(at,
+                         file->first + ".csv has no column " + Quote(column) + " (" +
+                             Join(columns) + ")");
+                }
+                expect.select.push_back(parseValue(Key(at, column),
+                                                   column,
+                                                   select[column],
+                                                   true,
+                                                   false,
+                                                   "a number or a text"));
+                parts.push_back(column + " = " + expect.select.back().text);
+            }
+            expect.what += " where " + Join(parts);
+        }
+        if (item.isMember("rows"))
+        {
+            expect.checks.push_back(parseValue(Key(where, "rows"),
+                                               "",
+                                               item["rows"],
+                                               false,
+                                               true,
+                                               "a number, or {min, max}"));
+        }
+        for (const auto& key : item.getMemberNames())
+        {
+            if (key == "in" || key == "where" || key == "rows")
+            {
+                continue;
+            }
+            if (!isColumn(key))
+            {
+                Fail(where,
+                     "unknown key " + Quote(key) + ": expected in, where, rows, or a column of " +
+                         file->first + ".csv (" + Join(columns) + ")");
+            }
+            expect.checks.push_back(parseValue(Key(where, key),
+                                               key,
+                                               item[key],
+                                               true,
+                                               true,
+                                               "a number, a text, or {min, max}"));
+        }
+        if (expect.checks.empty())
+        {
+            Fail(where, "nothing to check: give rows, or a column of " + file->first + ".csv");
+        }
+        m_expects.push_back(expect);
     }
 }
 
@@ -2953,6 +3187,7 @@ P4Scenario::Run()
     try
     {
         WriteResults();
+        CheckResults();
     }
     catch (...)
     {
@@ -3008,8 +3243,7 @@ P4Scenario::WriteResults()
     WriteFile("run.json", Json::writeString(writer, run) + "\n");
 
     std::ostringstream apps;
-    apps << "app,type,host,to,port,start_ns,stop_ns,tx_packets,tx_bytes,rx_packets,rx_bytes,"
-            "lost\n";
+    apps << RESULT_COLUMNS.at("apps") << "\n";
     for (uint32_t i = 0; i < m_apps.size(); i++)
     {
         const Application& app = m_apps[i];
@@ -3059,9 +3293,7 @@ P4Scenario::WriteResults()
             return known ? std::to_string(value) : std::string();
         };
         std::ostringstream streams;
-        streams << "stream,name,from,to,tx_packets,tx_bytes,rx_packets,rx_bytes,lost_packets,"
-                   "reordered_packets,delay_mean_ns,delay_min_ns,delay_max_ns,jitter_mean_ns,"
-                   "first_tx_ns,last_rx_ns\n";
+        streams << RESULT_COLUMNS.at("streams") << "\n";
         for (uint32_t s = 0; s < m_streams.size(); s++)
         {
             const Stream& stream = m_streams[s];
@@ -3101,9 +3333,7 @@ P4Scenario::WriteResults()
             return known ? std::to_string(value) : std::string();
         };
         std::ostringstream flows;
-        flows << "flow,src_host,dst_host,src,dst,protocol,src_port,dst_port,tx_packets,tx_bytes,"
-                 "rx_packets,rx_bytes,lost_packets,delay_mean_ns,delay_min_ns,delay_max_ns,"
-                 "jitter_mean_ns,first_tx_ns,last_rx_ns\n";
+        flows << RESULT_COLUMNS.at("flows") << "\n";
         for (const auto& [key, flow] : ordered)
         {
             std::string protocol = key->protocol == IP_UDP   ? "udp"
@@ -3149,8 +3379,7 @@ P4Scenario::WriteResults()
             return a.time != b.time ? a.time < b.time : a.sw < b.sw;
         });
         std::ostringstream queues;
-        queues << "time_ns,switch,event,port,queue,bytes,queue_depth,port_backlog,sojourn_ns,"
-                  "packet,copy\n";
+        queues << RESULT_COLUMNS.at("queues") << "\n";
         for (const auto& event : events)
         {
             const P4QueueTraceInfo& info = event.row->info;
@@ -3166,6 +3395,124 @@ P4Scenario::WriteResults()
         WriteFile("queues.csv", queues.str());
     }
 #endif
+}
+
+void
+P4Scenario::CheckResults()
+{
+    m_expectResults.clear();
+    // Whether a cell has the text, or a number in the range
+    auto matches = [](const ExpectValue& value, const std::string& cell) {
+        if (value.isText)
+        {
+            return cell == value.text;
+        }
+        std::optional<double> number = CellNumber(cell);
+        return number.has_value() && (!value.hasMin || *number >= value.min) &&
+               (!value.hasMax || *number <= value.max);
+    };
+
+    for (const auto& expect : m_expects)
+    {
+        ExpectResult result;
+        result.what = expect.what;
+        std::string path = (std::filesystem::path(m_outputDir) / (expect.file + ".csv")).string();
+        std::ifstream in(path);
+        std::string line;
+        if (!in || !std::getline(in, line))
+        {
+            result.reason = "cannot read " + path;
+            m_expectResults.push_back(result);
+            continue;
+        }
+        std::vector<std::string> header = SplitCsv(line);
+        auto indexOf = [&header](const std::string& column) {
+            return size_t(std::find(header.begin(), header.end(), column) - header.begin());
+        };
+
+        // The first row where a check fails, and how many fail
+        struct Miss
+        {
+            uint64_t count{0};
+            std::string row;
+            std::string cell;
+        };
+
+        std::vector<Miss> misses(expect.checks.size());
+        uint64_t rows = 0;
+        uint64_t row = 0;
+        while (std::getline(in, line))
+        {
+            row++;
+            std::vector<std::string> cells = SplitCsv(line);
+            auto cellOf = [&cells, &indexOf](const std::string& column) {
+                size_t at = indexOf(column);
+                return at < cells.size() ? cells[at] : std::string();
+            };
+            bool selected = std::all_of(
+                expect.select.begin(),
+                expect.select.end(),
+                [&](const ExpectValue& value) { return matches(value, cellOf(value.column)); });
+            if (!selected)
+            {
+                continue;
+            }
+            rows++;
+            for (size_t c = 0; c < expect.checks.size(); c++)
+            {
+                const ExpectValue& check = expect.checks[c];
+                std::string cell = check.column.empty() ? "" : cellOf(check.column);
+                if (!check.column.empty() && !matches(check, cell) && misses[c].count++ == 0)
+                {
+                    // A row of queues.csv by its line, the others by their first column
+                    misses[c].row = expect.file == "queues" ? "row " + std::to_string(row)
+                                                            : header[0] + " " + cells[0];
+                    misses[c].cell = cell;
+                }
+            }
+        }
+
+        std::vector<std::string> reasons;
+        for (size_t c = 0; c < expect.checks.size(); c++)
+        {
+            const ExpectValue& check = expect.checks[c];
+            const Miss& miss = misses[c];
+            if (check.column.empty())
+            {
+                if (!matches(check, std::to_string(rows)))
+                {
+                    reasons.push_back(std::to_string(rows) + (rows == 1 ? " row" : " rows") +
+                                      ", expected " + check.text);
+                }
+            }
+            else if (rows == 0)
+            {
+                std::string none = expect.select.empty() ? "no rows" : "no such rows";
+                if (std::find(reasons.begin(), reasons.end(), none) == reasons.end())
+                {
+                    reasons.push_back(none);
+                }
+            }
+            else if (miss.count > 0)
+            {
+                std::string reason =
+                    check.column + " is " + (miss.cell.empty() ? "empty" : miss.cell);
+                if (rows > 1)
+                {
+                    reason += " in " + miss.row;
+                }
+                if (miss.count > 1)
+                {
+                    reason += " and " + std::to_string(miss.count - 1) + " more " +
+                              (miss.count == 2 ? "row" : "rows");
+                }
+                reasons.push_back(reason + ", expected " + check.text);
+            }
+        }
+        result.holds = reasons.empty();
+        result.reason = Join(reasons, "; ");
+        m_expectResults.push_back(result);
+    }
 }
 
 const std::string&
@@ -3238,6 +3585,12 @@ const std::vector<P4Scenario::StreamResult>&
 P4Scenario::GetStreamResults() const
 {
     return m_streamResults;
+}
+
+const std::vector<P4Scenario::ExpectResult>&
+P4Scenario::GetExpectResults() const
+{
+    return m_expectResults;
 }
 
 const std::vector<std::string>&

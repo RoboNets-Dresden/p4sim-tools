@@ -425,6 +425,49 @@ class P4ScenarioMistakesTestCase : public TestCase
         Expect(headers(R"(["ethernet", {"ipv4": {"ttl": -1}}])"),
                "streams[0].headers[1].ipv4.ttl: expected a whole number, a MAC or IPv4 address, "
                "or hex digits such as \"0x88b5\", got a number below 0 or with a fraction");
+
+        // Checks of the results
+        auto expect = [&m](const std::string& json) {
+            return Replace(m, R"("hosts")", R"("expect": [)" + json + R"(], "hosts")");
+        };
+        Expect(Replace(m, R"("hosts")", R"("expect": {"in": "apps"}, "hosts")"),
+               "expect: expected a list of checks, got a mapping");
+        Expect(expect(R"({"rows": 1})"),
+               "expect[0]: missing key \"in\": apps, flows, streams or queues");
+        Expect(expect(R"({"in": "logs", "rows": 1})"),
+               "expect[0].in: expected apps, flows, streams or queues, got \"logs\"");
+        Expect(expect(R"({"in": "streams", "rows": 1})"),
+               "expect[0].in: streams.csv is written only for streams");
+        Expect(expect(R"({"in": "queues", "rows": 1})"),
+               "expect[0].in: queues.csv is written only with output.queues: true");
+        Expect(Replace(expect(R"({"in": "flows", "rows": 1})"),
+                       R"("hosts")",
+                       R"("output": {"flows": false}, "hosts")"),
+               "expect[0].in: flows.csv is not written: output.flows is false");
+        Expect(expect(R"({"in": "apps"})"),
+               "expect[0]: nothing to check: give rows, or a column of apps.csv");
+        Expect(expect(R"({"in": "apps", "where": {"type": "udp-echo-client"}})"),
+               "expect[0]: nothing to check: give rows, or a column of apps.csv");
+        Expect(expect(R"({"in": "apps", "lost_packets": 0})"),
+               "expect[0]: unknown key \"lost_packets\": expected in, where, rows, or a column "
+               "of apps.csv (app, type, host,");
+        Expect(expect(R"({"in": "apps", "where": {"name": "a"}, "rows": 1})"),
+               "expect[0].where: apps.csv has no column \"name\" (app, type, host,");
+        Expect(expect(R"({"in": "apps", "where": {}, "rows": 1})"),
+               "expect[0].where: give a column and its value, or leave where out for all rows");
+        Expect(expect(R"({"in": "apps", "where": {"lost": {"min": 1}}, "rows": 1})"),
+               "expect[0].where.lost: expected a number or a text, got a mapping");
+        Expect(expect(R"({"in": "apps", "rows": "many"})"),
+               "expect[0].rows: expected a number, or {min, max}, got \"many\"");
+        Expect(expect(R"({"in": "apps", "lost": {"least": 1}})"),
+               "expect[0].lost: unknown key \"least\" (known keys: min, max)");
+        Expect(expect(R"({"in": "apps", "lost": {}})"), "expect[0].lost: give min, max or both");
+        Expect(expect(R"({"in": "apps", "lost": {"min": 2, "max": 1}})"),
+               "expect[0].lost: min is above max");
+        Expect(expect(R"({"in": "apps", "lost": {"max": "2"}})"),
+               "expect[0].lost.max: expected a number, got \"2\"");
+        Expect(expect(R"({"in": "apps", "lost": true})"),
+               "expect[0].lost: expected a number, a text, or {min, max}, got true");
     }
 };
 
@@ -1495,6 +1538,82 @@ class P4StreamParserTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * The checks of key expect: which hold, and what the others report
+ */
+class P4ScenarioExpectTestCase : public TestCase
+{
+  public:
+    P4ScenarioExpectTestCase()
+        : TestCase(
+              "expect: the number of rows and the values of their columns, checked after Run()")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // h1 sends three echo requests to h2: two flows, request and reply, of three packets
+        std::string json = Replace(Replace(MINIMAL,
+                                           R"("program": "p4sim:examples/p4src/hello/hello.json")",
+                                           R"("program": "p4sim:examples/p4src/hello/hello.json",
+                       "flow_table": "p4sim:examples/p4src/hello/flowtable.txt")"),
+                                   R"("hosts")",
+                                   R"("applications": [
+                 {"type": "udp-echo-server", "host": "h2", "port": 9},
+                 {"type": "udp-echo-client", "host": "h1", "to": "h2", "port": 9, "packets": 3,
+                  "interval": "100ms", "start": "100ms"}],
+               "expect": [
+                 {"in": "apps", "where": {"type": "udp-echo-client"}, "rx_packets": 3},
+                 {"in": "flows", "rows": 2, "lost_packets": 0, "delay_mean_ns": {"max": 1000000}},
+                 {"in": "apps", "where": {"host": "h1", "port": 9}, "to": "h2"},
+                 {"in": "apps", "where": {"type": "udp-echo-client"}, "rx_packets": {"min": 4}},
+                 {"in": "flows", "rows": {"min": 3, "max": 5}},
+                 {"in": "flows", "where": {"src_host": "h9"}, "lost_packets": 0},
+                 {"in": "apps", "tx_packets": 3},
+                 {"in": "flows", "delay_mean_ns": {"max": 1}, "rows": {"max": 1}}],
+               "hosts")");
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        scenario.SetOutputDir(CreateTempDirFilename("expect"));
+        scenario.Build();
+        scenario.Run();
+
+        const auto& results = scenario.GetExpectResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), 8, "one outcome per check");
+        auto expect =
+            [&results,
+             this](uint32_t i, bool holds, const std::string& what, const std::string& reason) {
+                NS_TEST_EXPECT_MSG_EQ(results[i].holds,
+                                      holds,
+                                      "expect[" << i << "]: " << results[i].reason);
+                NS_TEST_EXPECT_MSG_EQ(results[i].what, what, "expect[" << i << "]");
+                NS_TEST_EXPECT_MSG_NE(results[i].reason.find(reason),
+                                      std::string::npos,
+                                      "expect[" << i << "]: expected \"" << reason << "\", got \""
+                                                << results[i].reason << "\"");
+            };
+        expect(0, true, "expect[0] apps.csv where type = udp-echo-client", "");
+        expect(1, true, "expect[1] flows.csv", "");
+        expect(2, true, "expect[2] apps.csv where host = h1, port = 9", "");
+        expect(3,
+               false,
+               "expect[3] apps.csv where type = udp-echo-client",
+               "rx_packets is 3, expected at least 4");
+        expect(4, false, "expect[4] flows.csv", "2 rows, expected between 3 and 5");
+        expect(5, false, "expect[5] flows.csv where src_host = h9", "no such rows");
+        // A server does not count what it sends: its cell is empty
+        expect(6, false, "expect[6] apps.csv", "tx_packets is empty in app 0, expected 3");
+        // Both checks fail: the reasons of both, the rows by their first column
+        expect(7, false, "expect[7] flows.csv", "2 rows, expected at most 1; delay_mean_ns is ");
+        NS_TEST_EXPECT_MSG_NE(
+            results[7].reason.find(" in flow 1 and 1 more row, expected at most 1"),
+            std::string::npos,
+            results[7].reason);
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -1517,6 +1636,7 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4StreamVxlanTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4StreamReorderTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4StreamParserTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioExpectTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 

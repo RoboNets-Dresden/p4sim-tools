@@ -60,3 +60,8 @@ applications:
   - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
   - {type: udp-echo-client, host: h2, to: h0, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
   - {type: udp-echo-client, host: h2, to: h1, port: 9, packets: 3, interval: 1s, size: 1024, start: 1s}
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  - {in: apps, where: {type: udp-echo-client}, rows: 6, rx_packets: 3}   # every reply comes back
+  - {in: flows, rows: 12, lost_packets: 0}

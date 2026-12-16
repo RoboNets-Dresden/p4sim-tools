@@ -13,7 +13,8 @@
  *
  * The file is JSON. python/p4sim_scenario.py runs a YAML file through this
  * program. Exit status: 0 when the scenario ran, 1 for a mistake in the
- * scenario, 2 for a mistake on the command line.
+ * scenario, 2 for a mistake on the command line, 3 when the scenario ran and a
+ * check of its key expect does not hold.
  */
 
 #include "ns3/command-line.h"
@@ -141,5 +142,24 @@ main(int argc, char* argv[])
         std::cout << " " << name;
     }
     std::cout << "\n";
-    return 0;
+
+    const auto& checks = scenario.GetExpectResults();
+    if (checks.empty())
+    {
+        return 0;
+    }
+    uint32_t hold = 0;
+    for (const auto& check : checks)
+    {
+        hold += check.holds ? 1 : 0;
+    }
+    std::cout << "expect: " << hold << " of " << checks.size() << " checks hold\n";
+    for (const auto& check : checks)
+    {
+        if (!check.holds)
+        {
+            std::cout << "  " << check.what << ": " << check.reason << "\n";
+        }
+    }
+    return hold == checks.size() ? 0 : 3;
 }

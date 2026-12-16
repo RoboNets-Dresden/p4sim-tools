@@ -1,5 +1,5 @@
 # The tests of the Python tool (python/) and a check of the example scenarios
-# against the schema. The build in ns-3 and its tests are not in CI yet.
+# against the schema. ns3.yml builds the module in ns-3 and runs its tests.
 name: Python
 
 on:

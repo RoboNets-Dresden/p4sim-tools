@@ -168,6 +168,15 @@ class P4Scenario
         int64_t lastRx{-1};      ///< when the last frame arrived
     };
 
+    /// The outcome of a check of the results (key expect), after Run()
+    struct ExpectResult
+    {
+        /// the check and its rows, such as "expect[1] streams.csv where name = tenant-a"
+        std::string what;
+        bool holds{false};  ///< whether it holds
+        std::string reason; ///< why it does not hold; empty when it does
+    };
+
     P4Scenario();
     ~P4Scenario();
     P4Scenario(const P4Scenario&) = delete;
@@ -199,7 +208,8 @@ class P4Scenario
 
     /**
      * \brief Run the simulation to the stop time, write the results into the
-     * output folder and destroy the simulator. Throws P4ScenarioError.
+     * output folder, check them against key expect, and destroy the simulator.
+     * Throws P4ScenarioError; a check that does not hold is in GetExpectResults().
      */
     void Run();
 
@@ -219,6 +229,8 @@ class P4Scenario
     const std::vector<StreamResult>& GetStreamResults() const;
     /// \return the files that Run() wrote, in the output folder
     const std::vector<std::string>& GetOutputFiles() const;
+    /// \return the outcome of each check of key expect, after Run()
+    const std::vector<ExpectResult>& GetExpectResults() const;
 
     /// \return the P4sim version this was built with, or "unknown"
     static std::string GetP4simVersion();
@@ -230,6 +242,27 @@ class P4Scenario
     static std::string GetToolsDir();
 
   private:
+    /// What a check of key expect compares a cell or the number of rows with
+    struct ExpectValue
+    {
+        std::string column; ///< the column; empty for the number of rows
+        bool isText{false}; ///< a text, which the cell must equal
+        std::string text;   ///< the text, or the numbers as the message gives them
+        double min{0};      ///< the smallest number
+        double max{0};      ///< the largest number
+        bool hasMin{false}; ///< min is given
+        bool hasMax{false}; ///< max is given
+    };
+
+    /// A check of key expect
+    struct Expect
+    {
+        std::string what;                ///< "expect[1] streams.csv where name = tenant-a"
+        std::string file;                ///< apps, flows, streams or queues
+        std::vector<ExpectValue> select; ///< where: the rows it checks
+        std::vector<ExpectValue> checks; ///< rows, then the columns
+    };
+
     void Parse(const Json::Value& root);
     Json::Value ExpandTopology(const Json::Value& topology) const;
     void ParseSwitches(const Json::Value& list);
@@ -238,6 +271,7 @@ class P4Scenario
     void ParseApplications(const Json::Value& list);
     void ParseOutput(const Json::Value& output);
     void ParseStreams(const Json::Value& list);
+    void ParseExpect(const Json::Value& list);
     void ComputeRoutes();
     std::string ResolvePath(const std::string& where, const std::string& path) const;
     int FindSwitch(const std::string& name) const; ///< \return its index, or -1
@@ -251,6 +285,7 @@ class P4Scenario
     void BuildStreams();
     void BuildOutputs();
     void WriteResults();
+    void CheckResults();
     void WriteFile(const std::string& name, const std::string& text, bool list = true);
 
     std::string m_name;                   ///< name
@@ -284,9 +319,11 @@ class P4Scenario
     std::vector<Ptr<P4TrafficReceiver>> m_receivers; ///< the receivers of the hosts
     /// UDP ports that get the outer UDP of a stream: (host, port), for discarding sinks
     std::vector<std::pair<uint32_t, uint16_t>> m_discards;
-    std::vector<std::string> m_outputFiles; ///< files written
-    bool m_loaded{false};                   ///< Load() succeeded
-    bool m_built{false};                    ///< Build() was called
+    std::vector<std::string> m_outputFiles;    ///< files written
+    std::vector<Expect> m_expects;             ///< expect
+    std::vector<ExpectResult> m_expectResults; ///< their outcome, after Run()
+    bool m_loaded{false};                      ///< Load() succeeded
+    bool m_built{false};                       ///< Build() was called
 
     std::unique_ptr<P4ScenarioFlowLog> m_flowLog;   ///< output.flows
     std::unique_ptr<P4ScenarioQueueLog> m_queueLog; ///< output.queues

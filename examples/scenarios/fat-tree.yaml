@@ -32,3 +32,11 @@ applications:
 
 output:
   flows: true
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  - {in: flows, rows: 6, lost_packets: 0}
+  # About 11 us a link: 10 us of delay, and 1.1 us to send a frame of 142 bytes at 1 Gbps
+  - {in: flows, where: {src_host: h1, dst_host: h2}, delay_mean_ns: {min: 20000, max: 25000}}
+  - {in: flows, where: {src_host: h1, dst_host: h3}, delay_mean_ns: {min: 40000, max: 50000}}
+  - {in: flows, where: {src_host: h1, dst_host: h16}, delay_mean_ns: {min: 60000, max: 70000}}

@@ -7,7 +7,7 @@ This repository is at an early stage. Its first milestone is "one file, one P4 e
 - [x] a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++ ([doc/scenario.md](doc/scenario.md));
 - [x] topologies (line, star, leaf-spine, fat tree) with IPv4 routes, ECMP or single paths, for a reference P4 router ([doc/scenario.md](doc/scenario.md#topology));
 - [x] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with fixed, incrementing and random fields, constant and Poisson rates, and loss, reordering and delay per stream ([doc/scenario.md](doc/scenario.md#streams));
-- [ ] example scenarios with tests on the ns-3 releases that P4sim supports, in CI.
+- [x] example scenarios that check their own results ([doc/scenario.md](doc/scenario.md#expect)), tested in CI on ns-3.39, ns-3.49 and Unison 3.39.
 
 ## A scenario
 
@@ -54,6 +54,14 @@ h2,h1,3,3,0,228
 
 `flows.csv` gives the loss and delay of each flow, `queues.csv` each packet in the queues of the switches. [doc/scenario.md](doc/scenario.md) describes all keys and results.
 
+A scenario can check its results: the runner reads them after the run, says which checks do not hold, and exits with 3 if one does not.
+
+```yaml
+expect:
+  - {in: apps, where: {type: udp-echo-client}, rx_packets: 3}      # every reply comes back
+  - {in: flows, lost_packets: 0, delay_mean_ns: {max: 30000}}
+```
+
 A scenario can name a shape instead of its switches, hosts and links; the switches then run a reference IPv4 router whose tables the runner fills, with ECMP where there are several shortest paths:
 
 ```yaml
@@ -62,6 +70,8 @@ routing: ecmp
 ```
 
 ## Examples
+
+Each example checks what it shows with `expect`.
 
 | Scenario | What it shows |
 |---|---|
@@ -92,7 +102,16 @@ It needs P4sim on ns-3.39 to 3.49, and JsonCpp, which P4sim needs too. `output.q
 
 ```
 ./test.py -s p4sim-tools                                  # the runner, in ns-3
+contrib/p4sim-tools/test/run-tests.sh                     # the runner and the examples with their checks
 python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python tool
+```
+
+With Unison's `--enable-mtp`, `run-tests.sh` also runs each example with 2 threads and compares the results with those of the run without threads.
+
+CI ([.github/workflows/ns3.yml](.github/workflows/ns3.yml)) builds P4sim's Docker image with ns-3.39, ns-3.49 and Unison 3.39, at the commit of P4sim in `P4SIM_REF`, and runs [test/ci.sh](test/ci.sh) in it: the build of p4sim-tools without warnings, then `run-tests.sh`. The same runs on your machine in an image of P4sim's Dockerfile:
+
+```
+docker run --rm -v "$PWD:/src:ro" <image of P4sim> bash /src/test/ci.sh
 ```
 
 ## Layout
@@ -106,7 +125,7 @@ python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python 
 | `p4/` | `ipv4-router`, the P4 program of `routing`, and its BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
 | `examples/scenarios/` | example scenarios |
 | `doc/` | documentation |
-| `test/` | the tests of the module |
+| `test/` | the tests of the module; `run-tests.sh`: the tests and the examples; `ci.sh`: the tests in P4sim's Docker image |
 
 ## License
 

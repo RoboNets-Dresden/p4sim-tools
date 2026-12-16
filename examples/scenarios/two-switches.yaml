@@ -51,3 +51,12 @@ applications:
 output:
   flows: true
   queues: true
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # Both flows lose packets, and wait in the queue of s1 to s2: more than 10 ms
+  - {in: flows, rows: 2, lost_packets: {min: 1}, delay_max_ns: {min: 10000000}}
+  # Each drop is in that queue: port 2 of s1
+  - {in: queues, where: {event: drop}, switch: s1, port: 2}
+  # udp-server counts the lost packets of h1 by their sequence numbers too
+  - {in: apps, where: {type: udp-server}, lost: {min: 1}}
