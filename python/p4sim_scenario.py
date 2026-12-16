@@ -183,23 +183,74 @@ def find_ns3(given=None):
     raise ScenarioError("cannot find ns-3: give --ns3 <folder of ns-3> or set NS3_DIR")
 
 
+# The line that ./ns3 run adds when the program it runs fails
+_NS3_FAILED = re.compile(r"^Command '.*' returned non-zero exit status")
+
+
+def _relay(source, target, temporary, given):
+    """Pass the lines of the runner on as they come, with the scenario file given
+    in place of the temporary JSON that the runner reads, and without the line of
+    ns3, whose command names that JSON and whose exit status the tool gives"""
+    for line in source:
+        text = line.decode("utf-8", errors="replace")
+        if not _NS3_FAILED.match(text):
+            target.write(text.replace(temporary, given))
+            target.flush()
+
+
+def _run_runner(command, ns3_dir, temporary, given):
+    """Run the runner through ns3 and pass its output on (_relay); returns its exit
+    status, 130 after Ctrl-C, and 141 when the reader of the output went away. The
+    runner runs in a session of its own, which the tool stops, as in sweeps."""
+    with subprocess.Popen(command, cwd=ns3_dir, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=hasattr(os, "killpg")) as process:
+        errors = threading.Thread(target=_relay,
+                                  args=(process.stderr, sys.stderr, temporary, given))
+        errors.start()
+        try:
+            _relay(process.stdout, sys.stdout, temporary, given)
+            return process.wait()
+        except BaseException as error:
+            # Ctrl-C, a reader that went away, or a mistake of the tool: the
+            # runner stops
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(process.pid, signal.SIGTERM)
+                else:
+                    process.terminate()
+            except OSError:
+                pass
+            process.wait()
+            if isinstance(error, KeyboardInterrupt):
+                return 130
+            if not isinstance(error, BrokenPipeError):
+                raise
+            # As after head: write nothing more, and end as on SIGPIPE
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return 141
+        finally:
+            errors.join()
+
+
 def run(path, ns3=None, out=None, build=True):
     """Run a scenario file with the runner of ns-3; returns its exit status: 0 when
     the scenario ran, 3 when it ran and a check of its key expect does not hold"""
     scenario = load(path)
     check(scenario, path)
     ns3_dir = find_ns3(ns3)
+    if build and subprocess.call([str(ns3_dir / "ns3"), "build", "p4sim-scenario"],
+                                 cwd=ns3_dir) != 0:
+        raise ScenarioError("the build of ns-3 failed")
     with tempfile.TemporaryDirectory(prefix="p4sim-scenario-") as tmp:
         json_path = Path(tmp) / "scenario.json"
         json_path.write_text(to_json(scenario), encoding="utf-8")
         args = [f"--file={json_path}", f"--base={Path(path).resolve().parent}"]
         if out:
             args.append(f"--out={Path(out).resolve()}")
-        command = [str(ns3_dir / "ns3"), "run"]
-        if not build:
-            command.append("--no-build")
-        command += ["--cwd", os.getcwd(), "p4sim-scenario " + " ".join(map(shlex.quote, args))]
-        status = subprocess.call(command, cwd=ns3_dir)
+        command = [str(ns3_dir / "ns3"), "run", "--no-build", "--cwd", os.getcwd(),
+                   "p4sim-scenario " + " ".join(map(shlex.quote, args))]
+        status = _run_runner(command, ns3_dir, str(json_path), str(path))
     # 3: the scenario ran, and a check of its key expect does not hold
     if status in (0, 3) and isinstance(scenario, dict) and Path(path).suffix != ".json":
         # Keep the file as written next to scenario.json, the file as run
@@ -662,7 +713,7 @@ def run_sweep(path, ns3=None, out=None, jobs=None, build=True, dry_run=False):
                     # The end of the log, without the exit status that ns3 adds
                     log = (folder / "run.log").read_text(encoding="utf-8", errors="replace")
                     lines = [line for line in log.strip().splitlines()
-                             if not re.match(r"^Command '.*' returned non-zero exit status", line)]
+                             if not _NS3_FAILED.match(line)]
                     for line in lines[-3:]:
                         print(f"      {line}")
         except BaseException as error:
