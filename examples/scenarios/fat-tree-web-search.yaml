@@ -1,0 +1,64 @@
+# A data-center experiment in one file: a fat tree with ECMP and DCTCP, the web
+# search workload, a probe with in-band network telemetry (INT), and samples of
+# the queues.
+#
+#   core1 .. core4         4 core switches
+#   agg1  .. agg8          2 aggregation switches in each of the 4 pods
+#   edge1 .. edge8         2 edge switches in each pod
+#   h1    .. h16           2 hosts on each edge switch; all links 1 Gbps
+#
+# The hosts open 50 TCP connections to random other hosts, for 40 % of the rate
+# of their links; most flows are short, most bytes are in long flows. ECMP
+# spreads them over the 4 paths between two pods, and the switches mark packets
+# with CE when 20 or more wait in a queue. A probe of 10 Mbps of UDP goes from h1
+# to h16 through 5 switches; each adds its hop latency and queue (int.csv).
+# queue_depth.csv has the packets waiting at each port, every millisecond,
+# counters.csv the packets that left the ports of the core switches, and fct.csv
+# the flow completion time and slowdown of each flow.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/fat-tree-web-search.yaml
+
+version: 0
+name: fat-tree-web-search
+stop: 500ms
+
+topology: {type: fat-tree, k: 4}
+link_defaults: {rate: 1Gbps, delay: 5us}
+routing: ecmp
+
+# A short retransmission timeout, as in data centers (doc/scenario.md#tcp)
+tcp: {congestion: dctcp, segment_size: 1448, min_rto: 5ms, delayed_ack: false}
+ecn: {threshold: 20}
+
+workloads:
+  - {name: web, cdf: web-search, load: 0.4, flows: 50, start: 10ms, stop: 150ms}
+
+applications:
+  - {type: packet-sink, host: h16, port: 5000, protocol: udp}
+  - {type: onoff, host: h1, to: h16, port: 5000, protocol: udp, rate: 10Mbps, size: 500,
+     start: 10ms, stop: 250ms}
+
+int:
+  collector: h15
+  flows: [{from: h1, to: h16, port: 5000}]
+
+output:
+  queue_depth: {every: 1ms}
+  counters: {every: 100ms, switches: [core1, core2, core3, core4],
+             names: [{name: port_tx, index: {max: 3}}]}
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # Every flow ends, and none is faster than alone
+  - {in: fct, rows: 50, end_ns: {min: 0}, slowdown: {min: 1}}
+  # The probe loses nothing, and crosses 5 switches: from the edge switch of h1
+  # up to a core switch and down to the edge switch of h16
+  - {in: flows, where: {protocol: udp}, rows: 1, lost_packets: 0}
+  - {in: int, where: {hop: 0}, switch: edge1}
+  - {in: int, where: {hop: 4}, switch: edge8}
+  # ECMP spreads the flows between the pods over all 4 core switches
+  - {in: counters, where: {switch: core1, time_ns: 400000000}, packets: {sum: {min: 1000}}}
+  - {in: counters, where: {switch: core2, time_ns: 400000000}, packets: {sum: {min: 1000}}}
+  - {in: counters, where: {switch: core3, time_ns: 400000000}, packets: {sum: {min: 1000}}}
+  - {in: counters, where: {switch: core4, time_ns: 400000000}, packets: {sum: {min: 1000}}}
