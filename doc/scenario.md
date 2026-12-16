@@ -32,7 +32,7 @@ Contents: [Running a scenario](#running-a-scenario) · [Values](#values) · [The
 python3 contrib/p4sim-tools/python/p4sim_scenario.py run my.yaml
 ```
 
-The tool converts the YAML file to JSON and runs the ns-3 program `p4sim-scenario` with it, from the ns-3 folder that contains `contrib/p4sim-tools` (or `--ns3 <folder>`, or `NS3_DIR`). Its other commands:
+The tool converts the YAML file to JSON and runs the ns-3 program `p4sim-scenario` with it, from the ns-3 folder that contains `contrib/p4sim-tools` (or `--ns3 <folder>`, or `NS3_DIR`). It passes on what the runner says, with the name of the YAML file in its messages, and exits with the status of the runner (below), or with 130 after Ctrl-C. Its other commands:
 
 | Command | What it does |
 |---|---|

@@ -63,6 +63,9 @@ MedianAnd99(std::vector<double> values, int precision)
 int
 main(int argc, char* argv[])
 {
+    // Each line at once, also into a pipe: p4sim_scenario.py passes the output on
+    std::cout << std::unitbuf;
+
     std::string file;
     std::string base;
     std::string out;

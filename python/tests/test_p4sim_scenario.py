@@ -631,6 +631,51 @@ class SweepRunTest(TempFiles):
         self.assertIn("flows.csv is missing in 4 of the runs", text)
 
 
+FAKE_RUNNER = r"""#!/usr/bin/env python3
+import json, shlex, sys
+from pathlib import Path
+args = dict(arg.split("=", 1) for arg in shlex.split(sys.argv[-1])[1:])
+scenario = json.loads(Path(args["--file"]).read_text())
+if scenario["stop"] == "1s":
+    sys.stderr.write("p4sim-scenario: " + args["--file"] + ': links[0].to: no switch or host named "s9"\n')
+    print("Command '" + sys.argv[-1] + "' returned non-zero exit status 1.")
+    sys.exit(1)
+print("scenario t")
+sys.stderr.write("a warning\n")
+print("results in", args["--out"])
+sys.exit(3)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "runs a script as ns3")
+class RunTest(TempFiles):
+    def setUp(self):
+        super().setUp()
+        self.ns3 = Path(self.tmp.name) / "ns-3"
+        self.ns3.mkdir()
+        (self.ns3 / "ns3").write_text(FAKE_RUNNER, encoding="utf-8")
+        (self.ns3 / "ns3").chmod(0o755)
+
+    def run_tool(self, scenario):
+        path = self.write("bad.json", json.dumps(scenario))
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = tool.run(str(path), ns3=self.ns3, out=Path(self.tmp.name) / "out", build=False)
+        return path, status, output.getvalue(), errors.getvalue()
+
+    def test_a_mistake_names_the_scenario_file(self):
+        path, status, output, errors = self.run_tool(SWEPT)
+        self.assertEqual(status, 1)
+        self.assertEqual(errors, f'p4sim-scenario: {path}: links[0].to: no switch or host named "s9"\n')
+        self.assertEqual(output, "")
+
+    def test_other_output_and_the_exit_status_pass(self):
+        path, status, output, errors = self.run_tool(dict(SWEPT, stop="2s"))
+        self.assertEqual(status, 3)
+        self.assertEqual(output, f"scenario t\nresults in {Path(self.tmp.name).resolve() / 'out'}\n")
+        self.assertEqual(errors, "a warning\n")
+
+
 class FindNs3Test(TempFiles):
     def test_given_folder(self):
         self.write("ns3", "")
