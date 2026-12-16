@@ -5,7 +5,11 @@
 # Authors: Mingyu Ma <mingyu.ma@tu-dresden.de>
 """Tests of python/p4sim_scenario.py: python3 -m unittest discover -s python/tests"""
 
+import contextlib
+import csv
+import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -17,6 +21,7 @@ import p4sim_scenario as tool  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "scenarios"
+SWEEPS = ROOT / "examples" / "sweeps"
 
 try:
     import yaml  # noqa: F401
@@ -371,6 +376,260 @@ class ColumnsTest(unittest.TestCase):
                 self.assertEqual(then["properties"]["where"]["propertyNames"]["enum"],
                                  runner[name])
                 self.assertEqual(then["propertyNames"]["enum"], ["in", "where", "rows"] + runner[name])
+
+# A scenario for the sweeps, in JSON, which needs no PyYAML
+SWEPT = {
+    "version": 0, "name": "t", "stop": "1s",
+    "switches": [{"name": "s1", "program": "p.json"}], "hosts": ["h1", "h2"],
+    "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"}],
+    "applications": [{"type": "udp-echo-server", "host": "h2", "port": 9},
+                     {"type": "udp-echo-client", "host": "h1", "to": "h2", "port": 9}],
+}
+
+
+class SweepTest(TempFiles):
+    def sweep(self, sweep, scenario=None):
+        self.write("s.json", json.dumps(SWEPT if scenario is None else scenario))
+        return tool.load_sweep(self.write("w.json", json.dumps({"scenario": "s.json", **sweep})))
+
+    @unittest.skipUnless(HAVE_YAML, "needs PyYAML")
+    def test_the_examples_are_valid(self):
+        files = sorted(SWEEPS.glob("*.yaml"))
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(file=path.name):
+                sweep = tool.load_sweep(path)
+                runs = list(tool.sweep_runs(sweep))
+                self.assertGreater(len(runs), 1)
+                for number, _, scenario in runs:
+                    tool.check(scenario, f"{path.name} run {number}")
+
+    def test_places(self):
+        self.assertEqual(tool._place("stop"), ["stop"])
+        self.assertEqual(tool._place("workloads[0].load"), ["workloads", 0, "load"])
+        self.assertEqual(tool._place("a.b[1][2].c-d"), ["a", "b", 1, 2, "c-d"])
+        for text in ["", "a..b", "0a", "a[x]", "a[0]b", ".a", "a.", "a[-1]", 3]:
+            with self.subTest(text=text):
+                self.assertIsNone(tool._place(text))
+
+    def test_runs(self):
+        sweep = self.sweep({
+            "set": {"tcp": {"min_rto": "5ms"}, "applications[1].packets": 3},
+            "vary": {"stop": ["1s", "2s"], "tcp.congestion": ["dctcp", "cubic", "newreno"]},
+        })
+        runs = list(tool.sweep_runs(sweep))
+        self.assertEqual([number for number, _, _ in runs], list(range(6)))
+        # The last place changes fastest
+        self.assertEqual([values for _, values, _ in runs][:4], [
+            ("1s", "dctcp"), ("1s", "cubic"), ("1s", "newreno"), ("2s", "dctcp")])
+        _, _, scenario = runs[4]
+        self.assertEqual(scenario["stop"], "2s")
+        self.assertEqual(scenario["tcp"], {"min_rto": "5ms", "congestion": "cubic"})
+        self.assertEqual(scenario["applications"][1]["packets"], 3)
+        # Each run has a scenario of its own
+        runs[0][2]["tcp"]["min_rto"] = "1ms"
+        self.assertEqual(runs[1][2]["tcp"]["min_rto"], "5ms")
+        self.assertNotIn("tcp", sweep["scenario"])
+        self.assertEqual(sweep["jobs"], 1)
+        self.assertEqual(sweep["out"], "p4sim-results/w")
+
+    def test_mistakes(self):
+        vary = {"vary": {"stop": ["1s"]}}
+        for sweep, message in [
+            ({"scenario": None, **vary}, "give scenario"),
+            ({"scenario": "s.json"}, "give vary"),
+            ({"scenario": "s.json", **vary, "sweep": 1}, "sweep: not a key of a sweep"),
+            ({"scenario": "x.json", **vary}, "x.json: cannot read it"),
+            ({"scenario": 1, **vary}, "scenario: expected the path of a scenario file"),
+            ({"vary": {}}, "vary: expected a mapping of places"),
+            ({"vary": {"stop": "1s"}}, r"vary: stop: expected a list of one or more values, "
+                                       r"got \"1s\""),
+            ({"vary": {"stop": []}}, "vary: stop: expected a list of one or more values"),
+            ({"vary": {"a..b": [1]}}, "vary: a..b: not a place in the scenario"),
+            ({"vary": {"tcp": [{}], "tcp.congestion": ["cubic"]}},
+             "vary: tcp.congestion is inside tcp"),
+            ({"set": {"tcp.min_rto": "5ms"}, "vary": {"tcp": [{}]}},
+             "vary: tcp would replace set: tcp.min_rto"),
+            ({"vary": {"applications[2].port": [9]}},
+             r"vary: applications\[2\].port: applications has 2 items, no \[2\]"),
+            ({"vary": {"workloads[0].load": [0.5]}},
+             r"vary: workloads\[0\].load: the scenario has no workloads"),
+            ({"vary": {"stop.time": [1]}}, "vary: stop.time: stop is \"1s\", not a mapping"),
+            ({"vary": {"hosts.h1": [1]}}, "vary: hosts.h1: hosts is a list, not a mapping"),
+            ({"vary": {"name[0]": [1]}}, r"vary: name\[0\]: name is \"t\", not a list"),
+            ({**vary, "summary": []}, "summary: expected a mapping of names"),
+            ({**vary, "summary": {"x": "fct"}}, "summary.x: expected a mapping such as"),
+            ({**vary, "summary": {"x": {"slowdown": "p99"}}}, "summary.x: give in, the results"),
+            ({**vary, "summary": {"x": {"in": "fcts"}}}, "summary.x.in: expected one of apps"),
+            ({**vary, "summary": {"x": {"in": "fct", "slowdwn": "p99"}}},
+             r"summary.x.slowdwn: fct.csv has no column slowdwn \(its columns: flow, "),
+            ({**vary, "summary": {"x": {"in": "fct", "where": {"size": 1}}}},
+             "summary.x.where.size: fct.csv has no column size"),
+            ({**vary, "summary": {"x": {"in": "fct", "where": {}}}},
+             "summary.x.where: expected a mapping of columns"),
+            ({**vary, "summary": {"x": {"in": "fct", "where": {"flow": True}}}},
+             "summary.x.where.flow: expected a number, a text or {min, max}, got true"),
+            ({**vary, "summary": {"x": {"in": "fct", "where": {"flow": {"least": 1}}}}},
+             "summary.x.where.flow: expected a range"),
+            ({**vary, "summary": {"x": {"in": "fct", "slowdown": "p99", "fct_ns": "max"}}},
+             "summary.x: give one column and its statistic"),
+            ({**vary, "summary": {"x": {"in": "fct", "slowdown": "p100"}}},
+             r"summary.x.slowdown: give min, max, mean, median, sum or a percentile such as "
+             r"p99 \(above 0 and below 100\), got \"p100\""),
+            ({**vary, "summary": {"x": {"in": "fct", "slowdown": {"p99": 1}}}},
+             "summary.x.slowdown: give min, max"),
+            ({**vary, "summary": {"stop": {"in": "fct"}}}, "summary: stop: sweep.csv has a column"),
+            ({**vary, "summary": {"status": {"in": "fct"}}}, "summary: status: sweep.csv has a"),
+            ({**vary, "summary": {"a b": {"in": "fct"}}}, "summary: a b: a name has a letter"),
+            ({**vary, "jobs": 0}, "jobs: expected the number of runs at the same time"),
+            ({**vary, "jobs": True}, "jobs: expected the number"),
+            ({**vary, "out": ""}, "out: expected the folder of the results"),
+        ]:
+            with self.subTest(message=message):
+                # The scenario s.json, unless the case gives another or none (None)
+                sweep = {"scenario": "s.json", **sweep}
+                if sweep["scenario"] is None:
+                    del sweep["scenario"]
+                self.write("s.json", json.dumps(SWEPT))
+                path = self.write("w.json", json.dumps(sweep))
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    tool.load_sweep(path)
+
+    def test_summary(self):
+        folder = Path(self.tmp.name)
+        self.write("fct.csv", "flow,workload,size_bytes,end_ns,slowdown\n"
+                              "0,web,1000,10,1.5\n"
+                              "1,web,2000,,\n"
+                              "2,web,500000,30,4\n"
+                              "3,web,3000,40,2\n"
+                              "4,data,8000,50,1\n")
+        columns = tool.result_columns()
+
+        def item(**given):
+            return tool._summary_item(given, columns, "summary.x")
+
+        summary = {
+            "rows": item(**{"in": "fct"}),
+            "unfinished": item(**{"in": "fct", "where": {"end_ns": ""}}),
+            "web": item(**{"in": "fct", "where": {"workload": "web"}}),
+            "short": item(**{"in": "fct", "where": {"size_bytes": {"max": 10000}}}),
+            "flow_2": item(**{"in": "fct", "where": {"flow": 2}, "slowdown": "max"}),
+            # The numbers of slowdown: 1.5, 4, 2, 1; the empty cell is left out
+            "min": item(**{"in": "fct", "slowdown": "min"}),
+            "max": item(**{"in": "fct", "slowdown": "max"}),
+            "sum": item(**{"in": "fct", "slowdown": "sum"}),
+            "mean": item(**{"in": "fct", "slowdown": "mean"}),
+            # (4 + 2 + 1) / 3, with six decimals
+            "long_mean": item(**{"in": "fct", "where": {"size_bytes": {"min": 3000}},
+                                 "slowdown": "mean"}),
+            # By nearest rank, as expect: the 2nd of 4 for the median, the 4th for p99
+            "median": item(**{"in": "fct", "slowdown": "median"}),
+            "p99": item(**{"in": "fct", "slowdown": "p99"}),
+            "p25": item(**{"in": "fct", "slowdown": "p25"}),
+            "p25.1": item(**{"in": "fct", "slowdown": "p25.1"}),
+            "none": item(**{"in": "fct", "where": {"end_ns": ""}, "slowdown": "mean"}),
+            "nothing": item(**{"in": "fct", "where": {"workload": "x"}, "slowdown": "sum"}),
+            "queues": item(**{"in": "queues"}),
+            "dropped": item(**{"in": "queues", "where": {"event": "drop"}}),
+        }
+        values, missing = tool.summarize(folder, summary)
+        self.assertEqual(values, {
+            "rows": "5", "unfinished": "1", "web": "4", "short": "4", "flow_2": "4",
+            "min": "1", "max": "4", "sum": "8.5", "mean": "2.125", "long_mean": "2.333333",
+            "median": "1.5",
+            "p99": "4", "p25": "1", "p25.1": "1.5", "none": "", "nothing": "",
+            "queues": "", "dropped": "",
+        })
+        self.assertEqual(missing, ["queues.csv"])
+
+    def test_values_as_cells(self):
+        for value, text in [(0.3, "0.3"), (2.0, "2"), (5, "5"), (True, "true"), (None, ""),
+                            ("cubic", "cubic"), ({"a": [1, 2]}, '{"a":[1,2]}'), (1e-7, "1e-07")]:
+            with self.subTest(value=value):
+                self.assertEqual(tool._text(value), text)
+
+    def test_dry_run(self):
+        self.write("s.json", json.dumps(SWEPT))
+        path = self.write("w.json", json.dumps({
+            "scenario": "s.json", "vary": {"stop": ["1s", "2s"], "seed": [1, 2]}, "jobs": 2}))
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            self.assertEqual(tool.run_sweep(path, dry_run=True), 0)
+        lines = shown.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^sweep w: 4 runs of .*s\.json, 2 at a time, results in "
+                                   r"p4sim-results.w$")
+        self.assertEqual(lines[1:], ["  runs/000  stop=1s seed=1", "  runs/001  stop=1s seed=2",
+                                     "  runs/002  stop=2s seed=1", "  runs/003  stop=2s seed=2"])
+
+
+# An ns3 for the tests of the sweeps: it writes fct.csv from the scenario, and
+# exits as the runner would: with 3 for stop 2s and seed 2, with 1 for stop 3s
+FAKE_NS3 = r"""#!/usr/bin/env python3
+import json, shlex, sys
+from pathlib import Path
+if sys.argv[1] == "build":
+    sys.exit(0)
+args = dict(arg.split("=", 1) for arg in shlex.split(sys.argv[-1])[1:])
+scenario = json.loads(Path(args["--file"]).read_text())
+out = Path(args["--out"])
+stop, seed = scenario["stop"], scenario["seed"]
+if stop == "3s":
+    print("p4sim-scenario: " + args["--file"] + ": stop: too late")
+    print("Command 'p4sim-scenario' returned non-zero exit status 1.")
+    sys.exit(1)
+(out / "fct.csv").write_text("flow,slowdown\n0,%d\n1,%d\n2,\n" % (seed, 10 * seed))
+print("results in", out)
+sys.exit(3 if (stop, seed) == ("2s", 2) else 0)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "runs a script as ns3")
+class SweepRunTest(TempFiles):
+    def test_a_sweep(self):
+        ns3 = Path(self.tmp.name) / "ns-3"
+        ns3.mkdir()
+        (ns3 / "ns3").write_text(FAKE_NS3, encoding="utf-8")
+        (ns3 / "ns3").chmod(0o755)
+        self.write("s.json", json.dumps(SWEPT))
+        path = self.write("w.json", json.dumps({
+            "scenario": "s.json",
+            "vary": {"stop": ["1s", "2s", "3s"], "seed": [1, 2]},
+            "summary": {"flows": {"in": "fct"}, "p99": {"in": "fct", "slowdown": "p99"},
+                        "lost": {"in": "flows", "lost_packets": "sum"}},
+            "jobs": 3,
+        }))
+        out = Path(self.tmp.name) / "results"
+        (out / "runs" / "009").mkdir(parents=True)  # of an earlier sweep
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            status = tool.run_sweep(path, ns3=ns3, out=out)
+        self.assertEqual(status, 1, shown.getvalue())
+        with (out / "sweep.csv").open(newline="", encoding="utf-8") as table:
+            rows = list(csv.reader(table))
+        self.assertEqual(rows[0], ["dir", "stop", "seed", "status", "wall_time_s", "flows", "p99",
+                                   "lost"])
+        self.assertEqual([row[:4] + row[5:] for row in rows[1:]], [
+            ["runs/000", "1s", "1", "ok", "3", "10", ""],
+            ["runs/001", "1s", "2", "ok", "3", "20", ""],
+            ["runs/002", "2s", "1", "ok", "3", "10", ""],
+            ["runs/003", "2s", "2", "checks do not hold", "3", "20", ""],
+            ["runs/004", "3s", "1", "failed", "", "", ""],
+            ["runs/005", "3s", "2", "failed", "", "", ""],
+        ])
+        self.assertEqual(sorted(p.name for p in (out / "runs").iterdir()),
+                         ["000", "001", "002", "003", "004", "005"])
+        self.assertTrue((out / "sweep.json").is_file())
+        self.assertTrue((out / "scenario.json").is_file())
+        self.assertEqual(json.loads((out / "runs" / "003" / "scenario.json").read_text())["stop"],
+                         "2s")
+        self.assertIn("results in", (out / "runs" / "000" / "run.log").read_text())
+        text = shown.getvalue()
+        self.assertIn("runs/004  stop=3s seed=1  failed", text)
+        self.assertIn("      p4sim-scenario: ", text)
+        self.assertNotIn("returned non-zero exit status", text)
+        self.assertIn("6 runs: 3 ok, 1 with checks that do not hold, 2 failed", text)
+        self.assertIn("flows.csv is missing in 4 of the runs", text)
+
 
 class FindNs3Test(TempFiles):
     def test_given_folder(self):

@@ -1,0 +1,34 @@
+# DCTCP against Cubic in the leaf-spine network of dctcp-web-search.yaml, at a
+# low and a high load, with two runs of the random numbers each: 8 runs.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py sweep \
+#       contrib/p4sim-tools/examples/sweeps/dctcp-cubic.yaml
+#
+# sweep.csv in p4sim-results/dctcp-cubic has a row for each run: its values,
+# whether it ran and its checks hold, and the summary below. The results of each
+# run are in runs/<number>. 40 flows a run are few: their percentiles change
+# from one run of the random numbers to the next, so compare several runs.
+
+scenario: ../scenarios/dctcp-web-search.yaml
+
+# For each run: the checks of the scenario are for its own load and DCTCP; here,
+# every flow ends
+set:
+  expect:
+    - {in: fct, rows: 40, end_ns: {min: 0}, slowdown: {min: 1}}
+
+# Each combination of these values is a run; the last changes fastest
+vary:
+  tcp.congestion: [dctcp, cubic]
+  workloads[0].load: [0.3, 0.9]
+  run: [1, 2]
+
+# The columns of sweep.csv after the values, from the results of each run
+summary:
+  flows: {in: fct}
+  slowdown_median: {in: fct, slowdown: median}
+  slowdown_p99: {in: fct, slowdown: p99}
+  short_slowdown_mean: {in: fct, where: {size_bytes: {max: 100000}}, slowdown: mean}
+  lost_packets: {in: flows, lost_packets: sum}
+
+jobs: 4

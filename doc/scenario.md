@@ -37,6 +37,7 @@ The tool converts the YAML file to JSON and runs the ns-3 program `p4sim-scenari
 | `check FILE...` | checks files against the schema `schema/scenario-v0.schema.json` |
 | `convert FILE [-o OUT]` | writes the scenario as JSON |
 | `run FILE [--out DIR] [--no-build]` | runs it; `--out` instead of `output.dir` |
+| `sweep FILE [--jobs N] [--dry-run] ...` | runs a scenario with each combination of values, and writes a summary of each run ([sweep.md](sweep.md)) |
 
 Reading YAML needs PyYAML, the check against the schema jsonschema (`pip install pyyaml jsonschema`). Without jsonschema the tool leaves that check out, and the runner still checks the file. The tool reads YAML with the scalars of YAML 1.2: `12:34:56:78:9a:bc` is a string, not a number in base 60, and only `true` and `false` are booleans.
 
