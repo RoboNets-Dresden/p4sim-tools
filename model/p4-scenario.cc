@@ -334,6 +334,36 @@ RouterMac(uint32_t index)
     return mac.str();
 }
 
+/// The entries of ECMP group \p group of switch \p sw, whose \p members next hops have
+/// 16 entries each: the member of each entry, in an order of the switch. The switches hash
+/// the same fields of a packet; with one entry per member, in the same order everywhere, a
+/// flow would take the same member at each switch, and in a fat tree the core switches
+/// behind the second member of the first aggregation switch, and behind the first of the
+/// second, would carry nothing. An order of its own at each switch makes their choices
+/// independent.
+std::vector<uint32_t>
+EcmpSlots(uint32_t sw, uint32_t group, uint32_t members)
+{
+    std::vector<uint32_t> slots(members * 16);
+    for (uint32_t i = 0; i < slots.size(); i++)
+    {
+        slots[i] = i % members;
+    }
+    // Fisher-Yates with splitmix64, which gives the same order on every platform
+    uint64_t state = (uint64_t(sw) << 32) | group;
+    auto next = [&state]() {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    for (uint32_t i = slots.size() - 1; i > 0; i--)
+    {
+        std::swap(slots[i], slots[next() % (i + 1)]);
+    }
+    return slots;
+}
+
 /// \return \p address in dotted decimal
 std::string
 Ipv4Text(uint32_t address)
@@ -2674,19 +2704,21 @@ P4Scenario::ComputeRoutes()
             else
             {
                 auto [group, added] = groups[s].try_emplace(next, uint32_t(groups[s].size() + 1));
+                const auto slots = EcmpSlots(s, group->second, next.size());
                 if (added)
                 {
-                    for (uint32_t m = 0; m < next.size(); m++)
+                    for (uint32_t slot = 0; slot < slots.size(); slot++)
                     {
-                        nhops[s] +=
-                            "table_add ecmp_nhop forward " + std::to_string(group->second) + " " +
-                            std::to_string(m) + " => " +
-                            forward(s, m_switches[next[m].neighbor].routerMac, next[m].port);
+                        const Hop& hop = next[slots[slot]];
+                        nhops[s] += "table_add ecmp_nhop forward " +
+                                    std::to_string(group->second) + " " + std::to_string(slot) +
+                                    " => " +
+                                    forward(s, m_switches[hop.neighbor].routerMac, hop.port);
                     }
                 }
                 action = "ecmp_select";
                 parameters =
-                    std::to_string(group->second) + " " + std::to_string(next.size()) + "\n";
+                    std::to_string(group->second) + " " + std::to_string(slots.size()) + "\n";
             }
             for (const auto& [address, length] : prefixes[d])
             {
