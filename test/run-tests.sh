@@ -10,9 +10,9 @@
 # each example that passed runs again with 2 threads, without its checks: its
 # apps.csv, streams.csv, queues.csv, the samples and int.csv must have the rows
 # of the run without threads, and fct.csv the same flows, bytes and finished
-# flows; its times may
-# differ, as TCP flows often meet at a queue at the same time (doc/scenario.md,
-# parallel).
+# flows; its times may differ, as TCP flows often meet at a queue at the same
+# time (doc/scenario.md, parallel). Then the packets after such a tie find other
+# queues, so the samples and int.csv need only the same samples and paths.
 #
 #   contrib/p4sim-tools/test/run-tests.sh [--keep=DIR]
 #
@@ -112,6 +112,17 @@ untimed() {
     awk -F, -v OFS=, '{ $7 = ($7 == "" ? "" : "end"); $8 = ""; $10 = ""; print }' "$1"
 }
 
+# The columns of samples and INT reports without their values: the time, switch and
+# port of each sample, the counter or register and its index, the path of each report
+sampled() {
+    case $(basename "$1") in
+    queue_depth.csv) cut -d, -f1-3 "$1" ;;
+    counters.csv | registers.csv) cut -d, -f1-4 "$1" ;;
+    int.csv) cut -d, -f3-9 "$1" ;;
+    *) cat "$1" ;;
+    esac
+}
+
 # With Unison: each example again with 2 threads, which must give the same rows
 if [ -n "$mtp_enabled" ]; then
     for name in "${ran[@]}"; do
@@ -136,8 +147,10 @@ EOF
         compared=()
         differ=()
         note=
-        for csv in apps.csv streams.csv queues.csv queue_depth.csv counters.csv registers.csv \
-            int.csv fct.csv; do
+        ties=
+        # fct.csv first: if its flows end at other times, events met at the same time
+        for csv in fct.csv apps.csv streams.csv queues.csv queue_depth.csv counters.csv \
+            registers.csv int.csv; do
             serial=$out/$name/$csv
             threads=$out/$name-threads/$csv
             [ -f "$serial" ] || continue
@@ -148,6 +161,11 @@ EOF
                 # A segment and an ACK that reach a queue in the same nanosecond, say
                 compared+=("fct.csv flows")
                 note="; other end times: events at the same time"
+                ties=1
+            elif [ -n "$ties" ] && cmp -s <(sampled "$serial" | sort) <(sampled "$threads" | sort); then
+                # Packets after such a tie find other queues
+                compared+=("$csv samples")
+                note="; other end times and queues: events at the same time"
             else
                 differ+=("$csv")
             fi

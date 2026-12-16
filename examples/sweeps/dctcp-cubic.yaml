@@ -12,8 +12,10 @@
 scenario: ../scenarios/dctcp-web-search.yaml
 
 # For each run: the checks of the scenario are for its own load and DCTCP; here,
-# every flow ends
+# every flow ends. The runs last 4 s: a full queue can drop the SYN of a flow,
+# with Cubic above all, and ns-3 sends it again after 3 s (ConnTimeout)
 set:
+  stop: 4s
   expect:
     - {in: fct, rows: 40, end_ns: {min: 0}, slowdown: {min: 1}}
 

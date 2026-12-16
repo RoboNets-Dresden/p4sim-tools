@@ -95,6 +95,7 @@ Each example checks what it shows with `expect`; each run of an example sweep ch
 | [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
 | [dctcp-web-search.yaml](examples/scenarios/dctcp-web-search.yaml) | the web search workload at half load over a leaf-spine network, with DCTCP and ECN marking: the flow completion time and slowdown of each flow |
 | [int-leaf-spine.yaml](examples/scenarios/int-leaf-spine.yaml) | two tenants congest a link of a leaf-spine network; INT shows which spine and port |
+| [fat-tree-web-search.yaml](examples/scenarios/fat-tree-web-search.yaml) | all of it in one file: the web search workload over a fat tree with ECMP and DCTCP, a probe with INT, and samples of the queues |
 
 | Sweep | What it shows |
 |---|---|

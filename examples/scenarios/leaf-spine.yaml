@@ -6,7 +6,9 @@
 #
 # The switches run the router of p4sim-tools (p4/ipv4-router); routing fills their
 # tables, and a leaf spreads the flows to another leaf over both spines by a hash of
-# their addresses and ports. Four hosts send 40 Mbps of UDP each to h5 and h6:
+# their addresses and ports. Four hosts send 30 Mbps of UDP each to h5 and h6. The
+# hash does not split them evenly: three of them take spine1, whose 100 Mbps link
+# to leaf3 still has room for them; through one spine, the four would not fit.
 # queues.csv shows the packets in both spines, flows.csv the loss and delay of each
 # flow. tables/ in the results has the tables of the switches, network.json the
 # switches, hosts and links that the topology made.
@@ -30,13 +32,13 @@ routing: ecmp
 applications:
   - {type: packet-sink, host: h5, port: 5000, protocol: udp}
   - {type: packet-sink, host: h6, port: 5000, protocol: udp}
-  - {type: onoff, host: h1, to: h5, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+  - {type: onoff, host: h1, to: h5, port: 5000, protocol: udp, rate: 30Mbps, size: 1000,
      start: 1s, stop: 2s}
-  - {type: onoff, host: h2, to: h6, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+  - {type: onoff, host: h2, to: h6, port: 5000, protocol: udp, rate: 30Mbps, size: 1000,
      start: 1.0001s, stop: 2s}
-  - {type: onoff, host: h3, to: h5, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+  - {type: onoff, host: h3, to: h5, port: 5000, protocol: udp, rate: 30Mbps, size: 1000,
      start: 1.0002s, stop: 2s}
-  - {type: onoff, host: h4, to: h6, port: 5000, protocol: udp, rate: 40Mbps, size: 1000,
+  - {type: onoff, host: h4, to: h6, port: 5000, protocol: udp, rate: 30Mbps, size: 1000,
      start: 1.0003s, stop: 2s}
 
 output:

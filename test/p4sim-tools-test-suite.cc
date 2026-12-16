@@ -1204,13 +1204,31 @@ class P4ScenarioRoutesTestCase : public TestCase
         Contains(leaf1,
                  "table_add ipv4_lpm forward 10.0.1.2/32 => 00:00:00:01:00:03 00:00:00:00:00:01 0",
                  "leaf1: its host");
-        Contains(leaf1,
-                 "table_add ecmp_nhop forward 1 0 => 00:00:00:01:00:03 00:00:00:01:00:01 1",
-                 "leaf1: spine1 in group 1");
-        Contains(leaf1,
-                 "table_add ecmp_nhop forward 1 1 => 00:00:00:01:00:03 00:00:00:01:00:02 2",
-                 "leaf1: spine2 in group 1");
-        Contains(leaf1, "table_add ipv4_lpm ecmp_select 10.0.2.0/24 => 1 2", "leaf1: to leaf2");
+        // Group 1 of a leaf: 16 entries for each spine, in an order of the leaf. Spine n is on
+        // port n of the leaf; leaf n has the MAC address 00:00:00:01:00:0<n+2>
+        auto order = [this](const std::string& routes, uint32_t leaf) {
+            std::string spines; // the spine of each entry
+            for (uint32_t slot = 0; slot < 32; slot++)
+            {
+                const std::string entry = "table_add ecmp_nhop forward 1 " +
+                                          std::to_string(slot) + " => 00:00:00:01:00:0" +
+                                          std::to_string(leaf + 2) + " 00:00:00:01:00:0";
+                const bool one = routes.find(entry + "1 1\n") != std::string::npos;
+                const bool two = routes.find(entry + "2 2\n") != std::string::npos;
+                NS_TEST_EXPECT_MSG_EQ((one != two),
+                                      true,
+                                      "leaf" << leaf << ": entry " << slot << " of group 1");
+                spines += one ? '1' : '2';
+            }
+            NS_TEST_EXPECT_MSG_EQ(std::count(spines.begin(), spines.end(), '1'),
+                                  std::ptrdiff_t(16),
+                                  "leaf" << leaf << ": spine1 in 16 entries, " << spines);
+            return spines;
+        };
+        const std::string order1 = order(leaf1, 1);
+        const std::string order2 = order(ecmp.GetSwitches()[3].routes, 2);
+        NS_TEST_EXPECT_MSG_NE(order1, order2, "leaf1 and leaf2: entries in an order of their own");
+        Contains(leaf1, "table_add ipv4_lpm ecmp_select 10.0.2.0/24 => 1 32", "leaf1: to leaf2");
         const std::string& spine1 = ecmp.GetSwitches()[0].routes;
         Contains(spine1,
                  "table_add ipv4_lpm forward 10.0.1.0/24 => 00:00:00:01:00:01 00:00:00:01:00:03 0",
