@@ -31,10 +31,14 @@ endif()
 build_lib(
   LIBNAME p4sim-tools
   SOURCE_FILES
+    model/p4-int-collector.cc
+    model/p4-sampler.cc
     model/p4-scenario.cc
     model/p4-traffic.cc
     model/p4-workload.cc
   HEADER_FILES
+    model/p4-int-collector.h
+    model/p4-sampler.h
     model/p4-scenario.h
     model/p4-traffic.h
     model/p4-workload.h

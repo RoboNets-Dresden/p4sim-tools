@@ -13,7 +13,10 @@
   "if": {"anyOf": [{"required": ["routing"]}, {"required": ["topology"]}]},
   "then": {"properties": {"static_arp": {"const": true}, "switches": {"items": {"not": {"anyOf": [{"required": ["program"]}, {"required": ["flow_table"]}]}, "properties": {"arch": {"const": "v1model"}}}}}},
   "else": {"properties": {"switches": {"items": {"required": ["program"]}}}},
-  "dependentSchemas": {"ecn": {"if": {"not": {"required": ["topology"]}}, "then": {"required": ["routing"]}}},
+  "dependentSchemas": {
+    "ecn": {"if": {"not": {"required": ["topology"]}}, "then": {"required": ["routing"]}},
+    "int": {"if": {"not": {"required": ["topology"]}}, "then": {"required": ["routing"]}}
+  },
   "properties": {
     "version": {"const": 0, "description": "The version of the scenario format: 0"},
     "name": {"$ref": "#/$defs/name", "description": "The name of the scenario (default: scenario)"},
@@ -57,6 +60,25 @@
       "description": "The program of routing marks ECN-capable packets with CE from this depth of a queue on",
       "properties": {"threshold": {"type": "integer", "minimum": 1, "maximum": 524287, "description": "Packets in the queue of the port as the packet enters it"}}
     },
+    "int": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["collector", "flows"],
+      "description": "In-band network telemetry: the switches of routing run p4/ipv4-router-int and add their metadata to the packets of these UDP flows; the collector writes int.csv",
+      "properties": {
+        "collector": {"$ref": "#/$defs/name", "description": "The host that gets the reports"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "The UDP port of the reports (default: 32766)"},
+        "max_hops": {"type": "integer", "minimum": 1, "maximum": 8, "description": "The most switches that add their metadata (default: 8)"},
+        "flows": {
+          "type": "array", "minItems": 1,
+          "description": "The UDP flows to watch",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["from", "to", "port"],
+            "properties": {"from": {"$ref": "#/$defs/name"}, "to": {"$ref": "#/$defs/name"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Their UDP destination port"}}
+          }
+        }
+      }
+    },
     "parallel": {
       "type": "object",
       "additionalProperties": false,
@@ -78,7 +100,22 @@
           ]
         },
         "flows": {"type": "boolean", "description": "flows.csv: loss and delay of each flow (default: true; false with parallel.threads)"},
-        "queues": {"type": "boolean", "description": "queues.csv: each packet in the queues of the switches (default: false)"}
+        "queues": {"type": "boolean", "description": "queues.csv: each packet in the queues of the switches (default: false)"},
+        "queue_depth": {
+          "type": "object", "additionalProperties": false, "required": ["every"],
+          "description": "queue_depth.csv: the packets and bytes waiting at each port of the switches, every interval; needs the queue traces of P4sim",
+          "properties": {"every": {"$ref": "#/$defs/time"}, "switches": {"$ref": "#/$defs/sampledSwitches"}}
+        },
+        "counters": {
+          "type": "object", "additionalProperties": false, "required": ["every", "names"],
+          "description": "counters.csv: counters of the programs of the switches, every interval",
+          "properties": {"every": {"$ref": "#/$defs/time"}, "switches": {"$ref": "#/$defs/sampledSwitches"}, "names": {"$ref": "#/$defs/sampledArrays"}}
+        },
+        "registers": {
+          "type": "object", "additionalProperties": false, "required": ["every", "names"],
+          "description": "registers.csv: registers of the programs of the switches, every interval",
+          "properties": {"every": {"$ref": "#/$defs/time"}, "switches": {"$ref": "#/$defs/sampledSwitches"}, "names": {"$ref": "#/$defs/sampledArrays"}}
+        }
       }
     },
     "expect": {"type": "array", "items": {"$ref": "#/$defs/expect"}, "description": "Checks of the results after the run; the runner exits with 3 if one does not hold (doc/scenario.md, expect)"}
@@ -344,6 +381,17 @@
       },
       "patternProperties": {"^p[0-9]+(\\.[0-9]+)?$": {"$ref": "#/$defs/expectAmount"}}
     },
+    "sampledSwitches": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}, "description": "The switches to sample (default: all)"},
+    "sampledArrays": {
+      "type": "array", "minItems": 1,
+      "description": "Counters or registers: a name in the program, or the end of one after a dot, for all its indexes; or {name, index} with an index or {min, max}",
+      "items": {"oneOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "object", "additionalProperties": false, "required": ["name"],
+         "properties": {"name": {"type": "string", "minLength": 1},
+                        "index": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "object", "additionalProperties": false, "minProperties": 1, "properties": {"min": {"type": "integer", "minimum": 0}, "max": {"type": "integer", "minimum": 0}}}]}}}
+      ]}
+    },
     "expectRange": {
       "type": "object",
       "additionalProperties": false,
@@ -355,7 +403,7 @@
       "required": ["in"],
       "description": "A check of a results file: the rows that where picks (default: all) and their number, or the values of their columns",
       "properties": {
-        "in": {"enum": ["apps", "flows", "streams", "queues", "fct"], "description": "apps.csv, flows.csv, streams.csv, queues.csv or fct.csv"},
+        "in": {"enum": ["apps", "flows", "streams", "queues", "queue_depth", "counters", "registers", "int", "fct"], "description": "apps.csv, flows.csv, streams.csv, queues.csv, queue_depth.csv, counters.csv, registers.csv, int.csv or fct.csv"},
         "where": {"type": "object", "minProperties": 1, "additionalProperties": {"oneOf": [{"type": "number"}, {"type": "string"}, {"$ref": "#/$defs/expectRange"}]}, "description": "The rows to check: columns and their values, or {min, max}"},
         "rows": {"oneOf": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/expectRange"}], "description": "The number of rows"}
       },
@@ -378,6 +426,18 @@
         {"if": {"required": ["in"], "properties": {"in": {"const": "queues"}}},
          "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]},
                   "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "queue_depth"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "port", "packets", "bytes", "max_packets", "max_bytes"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "port", "packets", "bytes", "max_packets", "max_bytes"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "counters"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "counter", "index", "packets", "bytes"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "counter", "index", "packets", "bytes"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "registers"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "register", "index", "value"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "register", "index", "value"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "int"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "report", "flow", "from", "to", "hop", "switch", "ingress_port", "egress_port", "hop_latency_ns", "queue", "queue_packets"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "report", "flow", "from", "to", "hop", "switch", "ingress_port", "egress_port", "hop_latency_ns", "queue", "queue_packets"]}}}}},
         {"if": {"required": ["in"], "properties": {"in": {"const": "fct"}}},
          "then": {"propertyNames": {"enum": ["in", "where", "rows", "flow", "workload", "from", "to", "size_bytes", "start_ns", "end_ns", "fct_ns", "ideal_ns", "slowdown", "rx_bytes"]},
                   "properties": {"where": {"propertyNames": {"enum": ["flow", "workload", "from", "to", "size_bytes", "start_ns", "end_ns", "fct_ns", "ideal_ns", "slowdown", "rx_bytes"]}}}}}

@@ -7,8 +7,9 @@
 # An example that needs the queue traces of a newer P4sim (output.queues) is
 # skipped with an older one. In an ns-3 of Unison configured with --enable-mtp,
 # each example that passed runs again with 2 threads, without its checks: its
-# apps.csv, streams.csv and queues.csv must have the rows of the run without
-# threads, and fct.csv the same flows, bytes and finished flows; its times may
+# apps.csv, streams.csv, queues.csv, the samples and int.csv must have the rows
+# of the run without threads, and fct.csv the same flows, bytes and finished
+# flows; its times may
 # differ, as TCP flows often meet at a queue at the same time (doc/scenario.md,
 # parallel).
 #
@@ -117,7 +118,8 @@ EOF
         compared=()
         differ=()
         note=
-        for csv in apps.csv streams.csv queues.csv fct.csv; do
+        for csv in apps.csv streams.csv queues.csv queue_depth.csv counters.csv registers.csv \
+            int.csv fct.csv; do
             serial=$out/$name/$csv
             threads=$out/$name-threads/$csv
             [ -f "$serial" ] || continue

@@ -253,6 +253,75 @@ class SchemaTest(TempFiles):
                 with self.assertRaisesRegex(tool.ScenarioError, message):
                     self.check(text)
 
+    def test_samples(self):
+        star = "version: 0\nstop: 100ms\ntopology: {type: star, hosts: 3}\n"
+        samples = ("output:\n"
+                   "  queue_depth: {every: 100us}\n"
+                   "  counters: {every: 1ms, switches: [s1],\n"
+                   "             names: [port_tx, {name: RouterEgress.port_tx, index: 2},\n"
+                   "                     {name: port_tx, index: {max: 2}}]}\n"
+                   "  registers: {every: 10ms, names: [MyEgress.packets]}\n"
+                   "expect:\n"
+                   "  - {in: queue_depth, where: {port: 2}, max_packets: {p99: {max: 64}}}\n"
+                   "  - {in: counters, where: {index: 2}, bytes: {max: 1e9}}\n"
+                   "  - {in: registers, rows: {min: 1}}\n")
+        self.assertTrue(self.check(star + samples))
+
+    def test_int(self):
+        leaf_spine = ("version: 0\nstop: 100ms\n"
+                      "topology: {type: leaf-spine, spines: 2, leaves: 2, hosts_per_leaf: 2}\n")
+        telemetry = ("int:\n"
+                     "  collector: h4\n"
+                     "  max_hops: 4\n"
+                     "  flows: [{from: h1, to: h3, port: 5000}, {from: h2, to: h3, port: 5000}]\n"
+                     "expect:\n"
+                     "  - {in: int, where: {switch: spine2, hop: 1}, queue_packets: {p99: {min: 1}}}\n")
+        self.assertTrue(self.check(leaf_spine + telemetry))
+
+    def test_int_mistakes(self):
+        leaf_spine = ("version: 0\nstop: 100ms\n"
+                      "topology: {type: leaf-spine, spines: 2, leaves: 2, hosts_per_leaf: 2}\n")
+        flows = "flows: [{from: h1, to: h3, port: 5000}]"
+        cases = [
+            (leaf_spine + "int: {" + flows + "}\n", r"int: 'collector' is a required property"),
+            (leaf_spine + "int: {collector: h4, flows: []}\n",
+             r"int.flows: \[\] (is too short|should be non-empty)"),
+            (leaf_spine + "int: {collector: h4, max_hops: 9, " + flows + "}\n",
+             r"int.max_hops: 9 is greater than the maximum of 8"),
+            (leaf_spine + "int: {collector: h4, flows: [{from: h1, to: h3}]}\n",
+             r"int.flows\[0\]: 'port' is a required property"),
+            (HELLO + "int: {collector: h2, " + flows + "}\n",
+             r"^s.yaml: 'routing' is a required property"),
+            (leaf_spine + "expect: [{in: int, event: drop}]\n", r"expect\[0\]: 'event' is not one of"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
+    def test_sample_mistakes(self):
+        star = "version: 0\nstop: 100ms\ntopology: {type: star, hosts: 3}\n"
+        cases = [
+            (star + "output: {queue_depth: 100us}\n",
+             r"output.queue_depth: '100us' is not of type 'object'"),
+            (star + "output: {queue_depth: {}}\n",
+             r"output.queue_depth: 'every' is a required property"),
+            (star + "output: {queue_depth: {every: 1ms, switches: []}}\n",
+             r"output.queue_depth.switches: \[\] (is too short|should be non-empty)"),
+            (star + "output: {counters: {every: 1ms}}\n",
+             r"output.counters: 'names' is a required property"),
+            (star + "output: {counters: {every: 1ms, names: [{index: 2}]}}\n",
+             r"output.counters.names\[0\]: 'name' is a required property"),
+            (star + "output: {registers: {every: 1ms, names: [{name: x, index: -1}]}}\n",
+             r"output.registers.names\[0\].index: -1 is less than the minimum of 0"),
+            (star + "expect: [{in: queue_depth, packets: 1, event: drop}]\n",
+             r"expect\[0\]: 'event' is not one of"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
+
     def test_expect_mistakes(self):
         def expect(text):
             return HELLO + "expect: [" + text + "]\n"
@@ -291,7 +360,8 @@ class ColumnsTest(unittest.TestCase):
         runner = {}
         for name, literals in re.findall(r'\{"(\w+)",\s*((?:"[^"]*"\s*)+)\}', block):
             runner[name] = "".join(re.findall(r'"([^"]*)"', literals)).split(",")
-        self.assertEqual(sorted(runner), ["apps", "fct", "flows", "queues", "streams"])
+        self.assertEqual(sorted(runner), ["apps", "counters", "fct", "flows", "int", "queue_depth",
+                                          "queues", "registers", "streams"])
         expect = json.loads(tool.SCHEMA.read_text(encoding="utf-8"))["$defs"]["expect"]
         self.assertEqual(sorted(expect["properties"]["in"]["enum"]), sorted(runner))
         for rule in expect["allOf"]:

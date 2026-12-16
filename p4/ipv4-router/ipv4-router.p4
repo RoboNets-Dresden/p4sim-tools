@@ -17,7 +17,9 @@
  * the hosts of a scenario know the MAC addresses of their gateways
  * (static_arp). With a threshold (key ecn), it marks an ECN-capable packet
  * with CE when the queue of its port holds that many packets or more as the
- * packet enters it.
+ * packet enters it. Counter port_tx counts the packets that leave each port
+ * and their bytes as they entered the switch (index: the port), for
+ * output.counters.
  *
  * The runner fills its tables:
  *   table_add ipv4_lpm forward <prefix> => <source MAC> <destination MAC> <port>
@@ -181,6 +183,9 @@ control RouterIngress(inout headers_t hdr,
 control RouterEgress(inout headers_t hdr,
                      inout metadata_t meta,
                      inout standard_metadata_t standard_metadata) {
+    // The packets that leave each port, and their bytes
+    counter(512, CounterType.packets_and_bytes) port_tx;
+
     action set_ecn_threshold(bit<19> threshold) {
         meta.ecnThreshold = threshold;
     }
@@ -194,6 +199,7 @@ control RouterEgress(inout headers_t hdr,
     }
 
     apply {
+        port_tx.count((bit<32>) standard_metadata.egress_port);
         ecn_threshold.apply();
         // ECT(0) or ECT(1) becomes CE (RFC 3168)
         if (hdr.ipv4.isValid() && meta.ecnThreshold != 0 &&

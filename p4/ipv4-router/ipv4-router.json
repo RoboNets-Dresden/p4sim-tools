@@ -9,6 +9,7 @@
         ["tmp_1", 8, false],
         ["tmp_2", 16, false],
         ["tmp_3", 16, false],
+        ["tmp_4", 32, false],
         ["metadata_t.srcPort", 16, false],
         ["metadata_t.dstPort", 16, false],
         ["metadata_t.ecmpGroup", 16, false],
@@ -280,7 +281,7 @@
       "id" : 0,
       "source_info" : {
         "filename" : "ipv4-router.p4",
-        "line" : 228,
+        "line" : 234,
         "column" : 8,
         "source_fragment" : "RouterDeparser"
       },
@@ -289,7 +290,20 @@
     }
   ],
   "meter_arrays" : [],
-  "counter_arrays" : [],
+  "counter_arrays" : [
+    {
+      "name" : "RouterEgress.port_tx",
+      "id" : 0,
+      "source_info" : {
+        "filename" : "ipv4-router.p4",
+        "line" : 187,
+        "column" : 48,
+        "source_fragment" : "port_tx"
+      },
+      "size" : 512,
+      "is_direct" : false
+    }
+  ],
   "register_arrays" : [],
   "calculations" : [
     {
@@ -324,7 +338,7 @@
       "id" : 1,
       "source_info" : {
         "filename" : "ipv4-router.p4",
-        "line" : 209,
+        "line" : 215,
         "column" : 8,
         "source_fragment" : "update_checksum( ..."
       },
@@ -398,7 +412,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 123,
+            "line" : 125,
             "column" : 8,
             "source_fragment" : "mark_to_drop(standard_metadata)"
           }
@@ -420,7 +434,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 123,
+            "line" : 125,
             "column" : 8,
             "source_fragment" : "mark_to_drop(standard_metadata)"
           }
@@ -442,7 +456,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 123,
+            "line" : 125,
             "column" : 8,
             "source_fragment" : "mark_to_drop(standard_metadata)"
           }
@@ -481,7 +495,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 127,
+            "line" : 129,
             "column" : 8,
             "source_fragment" : "hdr.ethernet.srcAddr = srcAddr"
           }
@@ -500,7 +514,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 128,
+            "line" : 130,
             "column" : 8,
             "source_fragment" : "hdr.ethernet.dstAddr = dstAddr"
           }
@@ -519,7 +533,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 129,
+            "line" : 131,
             "column" : 8,
             "source_fragment" : "standard_metadata.egress_spec = port"
           }
@@ -558,7 +572,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 127,
+            "line" : 129,
             "column" : 8,
             "source_fragment" : "hdr.ethernet.srcAddr = srcAddr"
           }
@@ -577,7 +591,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 128,
+            "line" : 130,
             "column" : 8,
             "source_fragment" : "hdr.ethernet.dstAddr = dstAddr"
           }
@@ -596,7 +610,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 129,
+            "line" : 131,
             "column" : 8,
             "source_fragment" : "standard_metadata.egress_spec = port"
           }
@@ -631,7 +645,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 133,
+            "line" : 135,
             "column" : 8,
             "source_fragment" : "meta.ecmpGroup = group"
           }
@@ -650,7 +664,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 137,
+            "line" : 139,
             "column" : 15,
             "source_fragment" : "hdr.ipv4.srcAddr"
           }
@@ -669,7 +683,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 137,
+            "line" : 139,
             "column" : 33,
             "source_fragment" : "hdr.ipv4.dstAddr"
           }
@@ -688,7 +702,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 137,
+            "line" : 139,
             "column" : 51,
             "source_fragment" : "hdr.ipv4.protocol"
           }
@@ -707,7 +721,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 137,
+            "line" : 139,
             "column" : 70,
             "source_fragment" : "meta.srcPort"
           }
@@ -726,7 +740,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 137,
+            "line" : 139,
             "column" : 84,
             "source_fragment" : "meta.dstPort"
           }
@@ -753,7 +767,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 134,
+            "line" : 136,
             "column" : 8,
             "source_fragment" : "hash(meta.ecmpMember, ..."
           }
@@ -761,7 +775,7 @@
       ]
     },
     {
-      "name" : "ipv4router171",
+      "name" : "ipv4router173",
       "id" : 6,
       "runtime_data" : [],
       "primitives" : [
@@ -802,7 +816,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 171,
+            "line" : 173,
             "column" : 12,
             "source_fragment" : "hdr.ipv4.ttl = hdr.ipv4.ttl - 1"
           }
@@ -839,7 +853,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 185,
+            "line" : 190,
             "column" : 8,
             "source_fragment" : "meta.ecnThreshold = threshold"
           }
@@ -856,6 +870,64 @@
           "parameters" : [
             {
               "type" : "field",
+              "value" : ["scalars", "tmp_4"]
+            },
+            {
+              "type" : "expression",
+              "value" : {
+                "type" : "expression",
+                "value" : {
+                  "op" : "&",
+                  "left" : {
+                    "type" : "field",
+                    "value" : ["standard_metadata", "egress_port"]
+                  },
+                  "right" : {
+                    "type" : "hexstr",
+                    "value" : "0xffffffff"
+                  }
+                }
+              }
+            }
+          ],
+          "source_info" : {
+            "filename" : "ipv4-router.p4",
+            "line" : 202,
+            "column" : 22,
+            "source_fragment" : "(bit<32>) standard_metadata.egress_port"
+          }
+        },
+        {
+          "op" : "count",
+          "parameters" : [
+            {
+              "type" : "counter_array",
+              "value" : "RouterEgress.port_tx"
+            },
+            {
+              "type" : "field",
+              "value" : ["scalars", "tmp_4"]
+            }
+          ],
+          "source_info" : {
+            "filename" : "ipv4-router.p4",
+            "line" : 202,
+            "column" : 8,
+            "source_fragment" : "port_tx.count((bit<32>) standard_metadata.egress_port)"
+          }
+        }
+      ]
+    },
+    {
+      "name" : "ipv4router208",
+      "id" : 10,
+      "runtime_data" : [],
+      "primitives" : [
+        {
+          "op" : "assign",
+          "parameters" : [
+            {
+              "type" : "field",
               "value" : ["ipv4", "ecn"]
             },
             {
@@ -865,7 +937,7 @@
           ],
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 202,
+            "line" : 208,
             "column" : 12,
             "source_fragment" : "hdr.ipv4.ecn = 3"
           }
@@ -879,7 +951,7 @@
       "id" : 0,
       "source_info" : {
         "filename" : "ipv4-router.p4",
-        "line" : 119,
+        "line" : 121,
         "column" : 8,
         "source_fragment" : "RouterIngress"
       },
@@ -890,7 +962,7 @@
           "id" : 0,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 169,
+            "line" : 171,
             "column" : 12,
             "source_fragment" : "drop()"
           },
@@ -915,11 +987,11 @@
           }
         },
         {
-          "name" : "tbl_ipv4router171",
+          "name" : "tbl_ipv4router173",
           "id" : 1,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 171,
+            "line" : 173,
             "column" : 25,
             "source_fragment" : "="
           },
@@ -931,10 +1003,10 @@
           "support_timeout" : false,
           "direct_meters" : null,
           "action_ids" : [6],
-          "actions" : ["ipv4router171"],
+          "actions" : ["ipv4router173"],
           "base_default_next" : "RouterIngress.ipv4_lpm",
           "next_tables" : {
-            "ipv4router171" : "RouterIngress.ipv4_lpm"
+            "ipv4router173" : "RouterIngress.ipv4_lpm"
           },
           "default_entry" : {
             "action_id" : 6,
@@ -948,7 +1020,7 @@
           "id" : 2,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 141,
+            "line" : 143,
             "column" : 10,
             "source_fragment" : "ipv4_lpm"
           },
@@ -986,7 +1058,7 @@
           "id" : 3,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 154,
+            "line" : 156,
             "column" : 10,
             "source_fragment" : "ecmp_nhop"
           },
@@ -1032,7 +1104,7 @@
           "id" : 0,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 168,
+            "line" : 170,
             "column" : 12,
             "source_fragment" : "!hdr.ipv4.isValid() || hdr.ipv4.ttl <= 1"
           },
@@ -1075,7 +1147,7 @@
             }
           },
           "true_next" : "tbl_drop",
-          "false_next" : "tbl_ipv4router171"
+          "false_next" : "tbl_ipv4router173"
         }
       ]
     },
@@ -1084,18 +1156,47 @@
       "id" : 1,
       "source_info" : {
         "filename" : "ipv4-router.p4",
-        "line" : 181,
+        "line" : 183,
         "column" : 8,
         "source_fragment" : "RouterEgress"
       },
-      "init_table" : "RouterEgress.ecn_threshold",
+      "init_table" : "tbl_ipv4router202",
       "tables" : [
         {
-          "name" : "RouterEgress.ecn_threshold",
+          "name" : "tbl_ipv4router202",
           "id" : 4,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 188,
+            "line" : 202,
+            "column" : 8,
+            "source_fragment" : "port_tx.count((bit<32>) standard_metadata.egress_port)"
+          },
+          "key" : [],
+          "match_type" : "exact",
+          "type" : "simple",
+          "max_size" : 1024,
+          "with_counters" : false,
+          "support_timeout" : false,
+          "direct_meters" : null,
+          "action_ids" : [9],
+          "actions" : ["ipv4router202"],
+          "base_default_next" : "RouterEgress.ecn_threshold",
+          "next_tables" : {
+            "ipv4router202" : "RouterEgress.ecn_threshold"
+          },
+          "default_entry" : {
+            "action_id" : 9,
+            "action_const" : true,
+            "action_data" : [],
+            "action_entry_const" : true
+          }
+        },
+        {
+          "name" : "RouterEgress.ecn_threshold",
+          "id" : 5,
+          "source_info" : {
+            "filename" : "ipv4-router.p4",
+            "line" : 193,
             "column" : 10,
             "source_fragment" : "ecn_threshold"
           },
@@ -1108,10 +1209,10 @@
           "direct_meters" : null,
           "action_ids" : [8, 7],
           "actions" : ["RouterEgress.set_ecn_threshold", "NoAction"],
-          "base_default_next" : "node_10",
+          "base_default_next" : "node_11",
           "next_tables" : {
-            "RouterEgress.set_ecn_threshold" : "node_10",
-            "NoAction" : "node_10"
+            "RouterEgress.set_ecn_threshold" : "node_11",
+            "NoAction" : "node_11"
           },
           "default_entry" : {
             "action_id" : 7,
@@ -1121,11 +1222,11 @@
           }
         },
         {
-          "name" : "tbl_ipv4router202",
-          "id" : 5,
+          "name" : "tbl_ipv4router208",
+          "id" : 6,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 202,
+            "line" : 208,
             "column" : 25,
             "source_fragment" : "="
           },
@@ -1136,14 +1237,14 @@
           "with_counters" : false,
           "support_timeout" : false,
           "direct_meters" : null,
-          "action_ids" : [9],
-          "actions" : ["ipv4router202"],
+          "action_ids" : [10],
+          "actions" : ["ipv4router208"],
           "base_default_next" : null,
           "next_tables" : {
-            "ipv4router202" : null
+            "ipv4router208" : null
           },
           "default_entry" : {
-            "action_id" : 9,
+            "action_id" : 10,
             "action_const" : true,
             "action_data" : [],
             "action_entry_const" : true
@@ -1153,11 +1254,11 @@
       "action_profiles" : [],
       "conditionals" : [
         {
-          "name" : "node_10",
+          "name" : "node_11",
           "id" : 1,
           "source_info" : {
             "filename" : "ipv4-router.p4",
-            "line" : 199,
+            "line" : 205,
             "column" : 12,
             "source_fragment" : "hdr.ipv4.isValid() && meta.ecnThreshold != 0 && ..."
           },
@@ -1253,7 +1354,7 @@
             }
           },
           "false_next" : null,
-          "true_next" : "tbl_ipv4router202"
+          "true_next" : "tbl_ipv4router208"
         }
       ]
     }
@@ -1264,7 +1365,7 @@
       "id" : 0,
       "source_info" : {
         "filename" : "ipv4-router.p4",
-        "line" : 209,
+        "line" : 215,
         "column" : 8,
         "source_fragment" : "update_checksum( ..."
       },
