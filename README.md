@@ -1,19 +1,23 @@
 # p4sim-tools
 
-Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3: run a whole experiment from one scenario file, generate topologies with their routes, send custom-header and tunnelled traffic, run data-center workloads with their flow completion times, and sweep a scenario over values of its parameters.
+[![ns-3](https://github.com/RoboNets-Dresden/p4sim-tools/actions/workflows/ns3.yml/badge.svg?branch=main)](https://github.com/RoboNets-Dresden/p4sim-tools/actions/workflows/ns3.yml?query=branch%3Amain)
+[![Python](https://github.com/RoboNets-Dresden/p4sim-tools/actions/workflows/python.yml/badge.svg?branch=main)](https://github.com/RoboNets-Dresden/p4sim-tools/actions/workflows/python.yml?query=branch%3Amain)
 
-This repository is at an early stage. Its first milestone is "one file, one P4 experiment":
+Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3. A scenario file describes a whole experiment, and a runner builds and runs it in ns-3 without any C++: the P4 switches with their programs and flow tables, or a topology whose routes the runner fills; the hosts and their traffic; the results to write; and checks of the results. One more file sweeps a scenario over values of its parameters.
 
-- [x] a scenario file (YAML) that describes switches, P4 programs, flow tables, hosts, links, applications and the results to write, and a runner that builds and runs it in ns-3 without any C++ ([doc/scenario.md](doc/scenario.md));
-- [x] topologies (line, star, leaf-spine, fat tree) with IPv4 routes, ECMP or single paths, for a reference P4 router ([doc/scenario.md](doc/scenario.md#topology));
-- [x] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with fixed, incrementing and random fields, constant and Poisson rates, and loss, reordering and delay per stream ([doc/scenario.md](doc/scenario.md#streams));
-- [x] example scenarios that check their own results ([doc/scenario.md](doc/scenario.md#expect)), tested in CI on ns-3.39, ns-3.49 and Unison 3.39.
+## Features
 
-The second milestone is data-center experiments. Done so far:
+- **Scenarios**: P4 switches (v1model, PSA or PNA) with their programs and flow tables, hosts, links, ns-3 applications and the results to write, in one YAML or JSON file that a JSON Schema describes; a mistake is reported with its place in the file ([doc/scenario.md](doc/scenario.md)).
+- **Topologies and routing**: line, star, leaf-spine and fat tree, with the IPv4 routes of a reference P4 router filled in, over ECMP or single paths ([topology](doc/scenario.md#topology), [routing](doc/scenario.md#routing)).
+- **Traffic generator**: streams of frames with Ethernet, VLAN, IPv4, UDP, VXLAN and headers of your own, with fixed, incrementing, random or listed fields, at a constant rate or as Poisson traffic; the loss, reordering and delay of each stream ([streams](doc/scenario.md#streams)).
+- **Data-center workloads**: TCP flows with the sizes of the web search and data mining workloads, at a load of the links, between random pairs, as a permutation or as incast; the completion time and slowdown of each flow; DCTCP and other TCP settings, and ECN marking in the reference router ([workloads](doc/scenario.md#workloads)).
+- **Telemetry**: each packet in the queues of the switches; samples of the queues of each port, and of counters and registers of the P4 programs; in-band network telemetry (INT-MD) with a collector that writes each switch of each report ([output](doc/scenario.md#output), [int](doc/scenario.md#int)).
+- **Checks**: a scenario can check its own results, row by row or by their mean, median or percentiles; the runner exits with 3 when a check does not hold, so a scenario is also a test ([expect](doc/scenario.md#expect)).
+- **Sweeps**: one command runs a scenario with each combination of values, several runs at a time, and writes a table with the values and a summary of the results of each run ([doc/sweep.md](doc/sweep.md)).
+- **Threads**: with one key, a scenario runs on the multithreaded simulator of Unison for ns-3, with the results of a run without threads but for the order of events at the same time ([parallel](doc/scenario.md#parallel)).
+- **Results to keep**: each run writes the scenario as it ran, the versions of P4sim and ns-3, and its results as CSV files that pandas, R or a spreadsheet read as they are ([results](doc/scenario.md#results)).
 
-- [x] workloads of TCP flows with the web search and data mining sizes, the flow completion time and slowdown of each flow, DCTCP and other TCP settings, ECN marking in the reference router, and percentiles in `expect` ([doc/scenario.md](doc/scenario.md#workloads));
-- [x] telemetry: the packets and bytes at each port of the switches, and counters and registers of their P4 programs, every interval ([doc/scenario.md](doc/scenario.md#samples)); in-band network telemetry (INT-MD) in the reference router, with a collector that writes each switch of each report ([doc/scenario.md](doc/scenario.md#int));
-- [x] sweeps: one command runs a scenario with each combination of values, several at a time, and writes a table with the values and a summary of the results of each run ([doc/sweep.md](doc/sweep.md)).
+[doc/tutorial.md](doc/tutorial.md) tries each of them in a Docker image of P4sim.
 
 ## A scenario
 
@@ -98,7 +102,23 @@ Each example checks what it shows with `expect`; each run of an example sweep ch
 
 ## Install
 
-p4sim-tools is an ns-3 module, like P4sim. Clone it next to P4sim and enable it:
+p4sim-tools is an ns-3 module, like P4sim. There is no release yet: use the `main` branch. The scenario format is at `version: 0`, and may still change.
+
+### In a Docker image of P4sim
+
+P4sim's [Dockerfile](https://github.com/RoboNets-Dresden/p4sim/blob/main/doc/docker.md) builds ns-3 with P4sim, BMv2 and p4c. [test/ci.sh](test/ci.sh) adds p4sim-tools to the ns-3 of the image, builds it and runs its tests and examples, as CI does:
+
+```
+git clone https://github.com/RoboNets-Dresden/p4sim.git
+docker build -t p4sim p4sim                    # 6 to 30 minutes
+git clone https://github.com/RoboNets-Dresden/p4sim-tools.git
+docker run -it --name p4sim-tools -v "$PWD/p4sim-tools:/src:ro" p4sim bash
+bash /src/test/ci.sh                           # in the container; then cd /ns3
+```
+
+### In your ns-3
+
+Clone p4sim-tools next to P4sim and enable it:
 
 ```
 cd ns-3
@@ -108,7 +128,21 @@ git clone https://github.com/RoboNets-Dresden/p4sim-tools.git contrib/p4sim-tool
 pip install pyyaml jsonschema                         # for YAML files
 ```
 
-It needs P4sim on ns-3.39 to 3.49, and JsonCpp, which P4sim needs too. `output.queues` needs a P4sim with the queue traces of the switches; the runner tells when the P4sim is older. `parallel.threads` needs an ns-3 of Unison configured with `--enable-mtp`.
+### Requirements
+
+- P4sim on ns-3.39 to ns-3.49, and JsonCpp, which P4sim needs too.
+- `output.queues` and `output.queue_depth` need a P4sim with the queue traces of the switches, on P4sim's `main` since [PR #183](https://github.com/RoboNets-Dresden/p4sim/pull/183); the runner tells when the P4sim is older.
+- `parallel.threads` needs an ns-3 of Unison configured with `--enable-mtp`.
+- Python 3 with PyYAML for YAML files, and jsonschema to check them against the schema.
+
+## Not supported
+
+- IPv4 only: the routes, the workloads and the headers of the streams have no IPv6. The streams have no MPLS, GRE or Geneve headers of their own; `custom` headers can write them.
+- `routing` fills the tables of the reference router [`p4/ipv4-router`](p4/ipv4-router/ipv4-router.p4) and its INT variant only; switches with other programs need their flow tables.
+- Nothing changes during a run: no links that fail, and no programs or flow tables that change at a time.
+- Several processes with MPI: P4sim has them, the runner does not; it runs with threads instead.
+- `queues.csv` says where a packet was dropped, not why.
+- No plots and no graphical interface: the results are CSV files for the tools you use.
 
 ## Tests
 
@@ -130,14 +164,14 @@ docker run --rm -v "$PWD:/src:ro" <image of P4sim> bash /src/test/ci.sh
 
 | Folder | Contents |
 |---|---|
-| `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams; `P4FlowSender`, `P4FlowReceiver` and `P4FlowSizeCdf`: the flows of the workloads |
+| `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams; `P4FlowSender`, `P4FlowReceiver` and `P4FlowSizeCdf`: the flows of the workloads; `P4SwitchSampler`: the samples; `P4IntCollector`: the collector of INT reports |
 | `runner/` | the ns-3 program `p4sim-scenario` |
 | `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios, and sweeps of them |
 | `schema/` | the JSON Schema of the scenario format |
-| `p4/` | `ipv4-router`, the P4 program of `routing`, and its BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
+| `p4/` | `ipv4-router`, the P4 program of `routing`, and `ipv4-router-int`, the same with INT, with their BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
 | `examples/scenarios/`, `examples/sweeps/` | example scenarios and sweeps |
 | `cdf/` | the distributions of flow sizes for `workloads`, from [datacenter/empirical-traffic-gen](https://github.com/datacenter/empirical-traffic-gen) (Apache-2.0) |
-| `doc/` | documentation |
+| `doc/` | the [tutorial](doc/tutorial.md), the [scenario format](doc/scenario.md) and [sweeps](doc/sweep.md) |
 | `test/` | the tests of the module; `run-tests.sh`: the tests and the examples; `ci.sh`: the tests in P4sim's Docker image |
 
 ## License

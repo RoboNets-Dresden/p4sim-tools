@@ -1,6 +1,6 @@
 # Scenario files
 
-A scenario file describes a whole P4sim experiment: the P4 switches with their programs and flow tables, the hosts, the links between them, the applications on the hosts, streams of frames with headers of your choice, and the results to write. The runner builds the network in ns-3, runs it and writes the results, without any C++.
+A scenario file describes a whole P4sim experiment: the P4 switches with their programs and flow tables, or a topology whose routes the runner fills; the hosts and the links between them; the traffic of the hosts: ns-3 applications, streams of frames with headers of your choice, and workloads of TCP flows; telemetry; the results to write; and checks of them. The runner builds the network in ns-3, runs it and writes the results, without any C++. [tutorial.md](tutorial.md) tries each feature once.
 
 ```yaml
 version: 0
@@ -23,6 +23,8 @@ applications:
   - {type: udp-echo-server, host: h2, port: 9}
   - {type: udp-echo-client, host: h1, to: h2, port: 9, packets: 3, interval: 100ms, start: 1s}
 ```
+
+Contents: [Running a scenario](#running-a-scenario) · [Values](#values) · [The keys](#the-keys): [top level](#top-level), [switches](#switches), [hosts](#hosts), [links](#links), [topology](#topology), [routing](#routing), [applications](#applications), [streams](#streams), [workloads](#workloads), [tcp](#tcp), [ecn](#ecn), [int](#int), [parallel](#parallel), [output](#output), [expect](#expect) · [Results](#results)
 
 ## Running a scenario
 
@@ -463,13 +465,13 @@ The runner writes into the output folder:
 | `fct.csv` | with `workloads`: each flow: when it started and ended, and its slowdown |
 | `<host>.pcap` | the frames of a host |
 
-`apps.csv` leaves a cell empty where an application does not count: a server does not count what it sends.
+`apps.csv` has one row per application, in the order of the scenario: `app` (its number, from 0), `type`, `host`, `to`, `port`, `start_ns`, `stop_ns`, the packets and bytes it sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`), and `lost`, the packets that a `udp-server` lost. It leaves a cell empty where an application does not count: a server does not count what it sends.
 
-`flows.csv` has one row per flow (addresses, protocol and ports), in the order the flows appeared, with the IPv4 packets and bytes (headers included) sent and received, `lost_packets` (sent minus received by the end of the simulation: let senders stop before it), and the mean, shortest and longest delay and the mean jitter in nanoseconds. The runner logs the packets where the hosts send them (`SendOutgoing` of `Ipv4L3Protocol`) and receive them (`LocalDeliver`), and matches them by addresses, protocol and IPv4 identification, which P4 programs keep. ns-3's flow monitor cannot measure through P4 switches: it marks packets with a packet tag, and a P4 switch sends a new packet without it.
+`flows.csv` has one row per flow, in the order the flows appeared: `flow` (its number, from 0), `src_host`, `dst_host`, `src`, `dst`, `protocol`, `src_port`, `dst_port`, the IPv4 packets and bytes (headers included) sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`), `lost_packets` (sent minus received by the end of the simulation: let senders stop before it), the mean, shortest and longest delay and the mean jitter in nanoseconds (`delay_mean_ns`, `delay_min_ns`, `delay_max_ns`, `jitter_mean_ns`), and when the first packet was sent and the last one arrived (`first_tx_ns`, `last_rx_ns`). The runner logs the packets where the hosts send them (`SendOutgoing` of `Ipv4L3Protocol`) and receive them (`LocalDeliver`), and matches them by addresses, protocol and IPv4 identification, which P4 programs keep. ns-3's flow monitor cannot measure through P4 switches: it marks packets with a packet tag, and a P4 switch sends a new packet without it.
 
-`streams.csv` has one row per stream: `stream` (its number, from 0), `name`, `from`, `to`, the frames and bytes sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, with their Ethernet headers), `lost_packets` (sent minus received by the end of the simulation), `reordered_packets` (frames that arrived after a later frame of the stream), the mean, shortest and longest delay and the mean jitter in nanoseconds, when the first frame was sent and when the last one arrived. A frame counts as sent when the host sends it, even if the queue of its device drops it; a frame that reaches several hosts (to a broadcast address) counts once at each.
+`streams.csv` has one row per stream: `stream` (its number, from 0), `name`, `from`, `to`, the frames and bytes sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, with their Ethernet headers), `lost_packets` (sent minus received by the end of the simulation), `reordered_packets` (frames that arrived after a later frame of the stream), the mean, shortest and longest delay and the mean jitter in nanoseconds (`delay_mean_ns`, `delay_min_ns`, `delay_max_ns`, `jitter_mean_ns`), and when the first frame was sent and when the last one arrived (`first_tx_ns`, `last_rx_ns`). A frame counts as sent when the host sends it, even if the queue of its device drops it; a frame that reaches several hosts (to a broadcast address) counts once at each.
 
-`queues.csv` has one row per event (`enqueue`, `dequeue`, `drop`) with the time, the switch, the port, the queue (on dequeue), the bytes of the packet, the packets in its queue and at its port, the time it spent in the queues, and BMv2's packet and copy id. These are the traces `QueueEnqueue`, `QueueDequeue` and `QueueDrop` of `P4SwitchNetDevice`: v1model and PSA switches without `EnableVoqFabric`, and PNA.
+`queues.csv` has one row per event: `time_ns`, `switch`, `event` (`enqueue`, `dequeue` or `drop`), `port`, `queue` (on dequeue), `bytes` (of the packet), `queue_depth` and `port_backlog` (the packets in its queue and at its port), `sojourn_ns` (the time it spent in the queues), and `packet` and `copy` (BMv2's packet and copy id). These are the traces `QueueEnqueue`, `QueueDequeue` and `QueueDrop` of `P4SwitchNetDevice`: v1model and PSA switches without `EnableVoqFabric`, and PNA.
 
 `queue_depth.csv` (`time_ns,switch,port,packets,bytes,max_packets,max_bytes`), `counters.csv` (`time_ns,switch,counter,index,packets,bytes`) and `registers.csv` (`time_ns,switch,register,index,value`, the value in decimal) have one row per sample and port or index, in the order of time, then of the switches; [samples](#samples) says how they are taken.
 
