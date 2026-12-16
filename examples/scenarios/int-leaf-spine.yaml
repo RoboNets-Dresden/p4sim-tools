@@ -1,0 +1,68 @@
+# In-band network telemetry (INT) finds where two tenants congest a link.
+#
+#   spine1   spine2           each leaf has a link to each spine
+#   leaf1    leaf2    leaf3
+#   h1 h2    h3 h4    h5 h6     10.0.<leaf>.0/24
+#
+# With single-path routing, all traffic to leaf2 crosses spine2. Tenant A (h1 to
+# h3) and tenant B (h5 to h4) each send 70 Mbps of UDP from different leaves; on
+# spine2 they meet on the 100 Mbps link to leaf2, and its queue fills. The
+# switches run p4/ipv4-router-int: each adds its ports, hop latency and queue to
+# the packets of both flows, and leaf2 reports them to the collector on h6.
+# int.csv has a row per switch and report: at spine2's port 1 (to leaf2) the
+# packets find a full queue of 64 and wait about 5 ms, at the uplinks of leaf1 and
+# leaf3 they find none. The queue drops the rest: here mostly tenant A's, as the
+# two constant rates meet the tail of the queue in step. counters.csv has the
+# packets that left each port of spine2, every 10 ms.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/int-leaf-spine.yaml
+
+version: 0
+name: int-leaf-spine
+stop: 200ms
+
+topology:
+  type: leaf-spine
+  spines: 2
+  leaves: 3
+  hosts_per_leaf: 2
+  host_links: {rate: 100Mbps, delay: 10us}
+  switch_links: {rate: 100Mbps, delay: 20us}
+  switch_attributes: {QueueBufferSize: 64}   # packets per port
+routing: single-path
+
+applications:
+  - {type: packet-sink, host: h3, port: 5000, protocol: udp}
+  - {type: packet-sink, host: h4, port: 5000, protocol: udp}
+  - {type: onoff, host: h1, to: h3, port: 5000, protocol: udp, rate: 70Mbps, size: 1000,
+     start: 20ms, stop: 120ms}
+  - {type: onoff, host: h5, to: h4, port: 5000, protocol: udp, rate: 70Mbps, size: 1000,
+     start: 20.1ms, stop: 120ms}
+
+int:
+  collector: h6
+  flows:
+    - {from: h1, to: h3, port: 5000}   # tenant A
+    - {from: h5, to: h4, port: 5000}   # tenant B
+
+# The packets that left the three ports of spine2, every 10 ms (counter port_tx,
+# whose 512 indexes are the ports the program could have)
+output:
+  counters: {every: 10ms, switches: [spine2], names: [{name: port_tx, index: {max: 2}}]}
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # Both tenants cross spine2 and leave it on port 1, to leaf2, the sink
+  - {in: int, where: {flow: 0, hop: 1}, switch: spine2, ingress_port: 0, egress_port: 1}
+  - {in: int, where: {flow: 1, hop: 1}, switch: spine2, ingress_port: 2, egress_port: 1}
+  - {in: int, where: {hop: 2}, switch: leaf2}
+  # The queue of spine2's port to leaf2 fills, and the packets wait there for
+  # milliseconds; the uplinks of leaf1 and leaf3 have no queue
+  - {in: int, where: {switch: spine2}, queue_packets: {median: {min: 30}},
+     hop_latency_ns: {median: {min: 1000000}}}
+  - {in: int, where: {hop: 0}, queue_packets: {max: 2}}
+  # The queue drops what does not fit, and port 1 sends at 100 Mbps as long as
+  # the tenants send and its queue lasts: over 1100 packets of about 1090 bytes
+  - {in: flows, where: {protocol: udp}, rows: 2, lost_packets: {sum: {min: 100}}}
+  - {in: counters, where: {index: 1, time_ns: 190000000}, packets: {min: 1100}}

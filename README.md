@@ -11,7 +11,8 @@ This repository is at an early stage. Its first milestone is "one file, one P4 e
 
 The second milestone is data-center experiments. Done so far:
 
-- [x] workloads of TCP flows with the web search and data mining sizes, the flow completion time and slowdown of each flow, DCTCP and other TCP settings, ECN marking in the reference router, and percentiles in `expect` ([doc/scenario.md](doc/scenario.md#workloads)).
+- [x] workloads of TCP flows with the web search and data mining sizes, the flow completion time and slowdown of each flow, DCTCP and other TCP settings, ECN marking in the reference router, and percentiles in `expect` ([doc/scenario.md](doc/scenario.md#workloads));
+- [x] telemetry: the packets and bytes at each port of the switches, and counters and registers of their P4 programs, every interval ([doc/scenario.md](doc/scenario.md#samples)); in-band network telemetry (INT-MD) in the reference router, with a collector that writes each switch of each report ([doc/scenario.md](doc/scenario.md#int)).
 
 ## A scenario
 
@@ -88,6 +89,7 @@ Each example checks what it shows with `expect`.
 | [custom-headers.yaml](examples/scenarios/custom-headers.yaml) | a VLAN tag and headers of your own through `hello.p4`, at a constant rate and as Poisson traffic |
 | [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
 | [dctcp-web-search.yaml](examples/scenarios/dctcp-web-search.yaml) | the web search workload at half load over a leaf-spine network, with DCTCP and ECN marking: the flow completion time and slowdown of each flow |
+| [int-leaf-spine.yaml](examples/scenarios/int-leaf-spine.yaml) | two tenants congest a link of a leaf-spine network; INT shows which spine and port |
 
 ## Install
 

@@ -9,6 +9,8 @@
 #ifndef P4_SCENARIO_H
 #define P4_SCENARIO_H
 
+#include "p4-int-collector.h"
+#include "p4-sampler.h"
 #include "p4-traffic.h"
 #include "p4-workload.h"
 
@@ -297,11 +299,38 @@ class P4Scenario
         bool hasMax{false};    ///< max is given
     };
 
+    /// output.queue_depth, output.counters or output.registers
+    struct Sampling
+    {
+        Time every;                     ///< the time between two samples; 0 for none
+        std::vector<uint32_t> switches; ///< the switches it samples
+        /// counters, registers: what to read, for each of the switches
+        std::vector<std::vector<P4SwitchSampler::Array>> arrays;
+    };
+
+    /// Key int: in-band network telemetry of p4/ipv4-router-int
+    struct Int
+    {
+        /// A UDP flow that the switches watch
+        struct Flow
+        {
+            uint32_t from{0}; ///< its sender, a host
+            uint32_t to{0};   ///< its receiver, a host
+            uint16_t port{0}; ///< its UDP destination port
+        };
+
+        bool on{false};          ///< the scenario has int
+        uint32_t collector{0};   ///< the host that gets the reports
+        uint16_t port{32766};    ///< their UDP port
+        uint32_t maxHops{8};     ///< the most switches that add their metadata
+        std::vector<Flow> flows; ///< the flows
+    };
+
     /// A check of key expect
     struct Expect
     {
         std::string what;                ///< "expect[1] streams.csv where name = tenant-a"
-        std::string file;                ///< apps, flows, streams, queues or fct
+        std::string file;                ///< apps, flows, streams, queues, fct, ...
         std::vector<ExpectValue> select; ///< where: the rows it checks
         std::vector<ExpectValue> checks; ///< rows, then the columns
     };
@@ -313,6 +342,25 @@ class P4Scenario
     void ParseLinks(const Json::Value& list, const Json::Value& defaults);
     void ParseApplications(const Json::Value& list);
     void ParseOutput(const Json::Value& output);
+    /**
+     * Key output.queue_depth, output.counters or output.registers
+     * \param where its place in the scenario
+     * \param value its value
+     * \param kind empty for queue_depth, else "counter" or "register"
+     * \return what it samples
+     */
+    Sampling ParseSampling(const std::string& where,
+                           const Json::Value& value,
+                           const std::string& kind) const;
+    /// Start the samplers of output.queue_depth, output.counters and output.registers
+    void BuildSamplers();
+    /// Write queue_depth.csv, counters.csv and registers.csv
+    void WriteSamples();
+    void ParseInt(const Json::Value& value);
+    /// Start the collector of key int
+    void BuildInt();
+    /// Write the rows of a report of the collector into int.csv
+    void IntReport(const P4IntCollector::Report& report);
     void ParseStreams(const Json::Value& list);
     void ParseTcp(const Json::Value& tcp);
     void ParseWorkloads(const Json::Value& list);
@@ -364,7 +412,12 @@ class P4Scenario
     std::vector<std::string> m_pcapHosts; ///< output.pcap
     bool m_flows{true};                   ///< output.flows
     bool m_queues{false};                 ///< output.queues
+    Sampling m_queueDepth;                ///< output.queue_depth
+    Sampling m_counters;                  ///< output.counters
+    Sampling m_registers;                 ///< output.registers
     std::string m_routing;                ///< routing: ecmp, single-path, or empty
+    std::string m_routerProgram;          ///< the program of routing
+    Int m_int;                            ///< int
     uint32_t m_ecnThreshold{0};           ///< ecn.threshold; 0 for none
     std::string m_network;                ///< the network that the topology made, as JSON
     std::string m_tcpCongestion;          ///< tcp.congestion: an ns-3 TypeId; empty for ns-3's
@@ -402,6 +455,12 @@ class P4Scenario
 
     std::unique_ptr<P4ScenarioFlowLog> m_flowLog;   ///< output.flows
     std::unique_ptr<P4ScenarioQueueLog> m_queueLog; ///< output.queues
+    /// The samplers of the switches, by switch; null for a switch without samples
+    std::vector<std::unique_ptr<P4SwitchSampler>> m_samplers;
+    Ptr<P4IntCollector> m_intCollector;           ///< key int, after Build()
+    std::map<uint32_t, uint32_t> m_hostByAddress; ///< key int: hosts by IPv4 address
+    std::vector<std::string> m_intRows;           ///< key int: the rows of int.csv
+    uint64_t m_intReports{0};                     ///< key int: the reports so far
 };
 
 } // namespace ns3

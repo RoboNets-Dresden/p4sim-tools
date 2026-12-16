@@ -97,6 +97,7 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `workloads` | | TCP flows between hosts, with sizes from a distribution, for a load of their links |
 | `tcp` | | the TCP of the hosts: congestion control, segment size, timeouts, ECN |
 | `ecn` | | with `routing`: the switches mark packets with CE from a depth of their queues on |
+| `int` | | with `routing`: in-band network telemetry: the switches add their metadata to the packets of UDP flows, and report it to a collector |
 | `parallel` | | a run with several threads |
 | `output` | | the results to write |
 | `expect` | | checks of the results, after the run |
@@ -174,6 +175,8 @@ With `routing`, the switches run [`p4/ipv4-router`](../p4/ipv4-router/ipv4-route
 - Switch `i` (from 0, in the order of the switches) has the MAC address `00:00:00:01:HH:LL` with `HHLL` = i+1 in hex. A switch sets the source MAC address of a packet to its own and the destination to that of the next switch or the host, and decreases the TTL; it drops a packet with TTL 1 or less, ARP, and IPv4 that it has no route for. Routing therefore needs `static_arp: true`, the default.
 
 The runner writes the tables to `tables/<switch>.txt` in the results, as `simple_switch_CLI` commands, and the switches load them from there. With [`ecn`](#ecn), they start with `table_set_default ecn_threshold set_ecn_threshold <threshold>`.
+
+The router counts the packets that leave each port, and their bytes as they entered the switch, in the counter `RouterEgress.port_tx` (index: the port), which [`output.counters`](#samples) can sample: `{name: port_tx, index: {max: 3}}` for ports 0 to 3.
 
 ### applications
 
@@ -332,6 +335,28 @@ ecn: {threshold: 20}
 
 With `routing`, the router of p4sim-tools marks a packet that is ECN-capable (ECT(0) or ECT(1)) with CE when `threshold` packets or more wait in the queue of its port as it enters (`enq_qdepth` of v1model), as the switches of DCTCP do. `threshold` is 1 to 524287. Without `ecn`, the router marks nothing. The hosts send ECN-capable packets with `tcp.congestion: dctcp` or `tcp.ecn: true`.
 
+### int
+
+```yaml
+int:
+  collector: h8                           # the host that gets the reports
+  flows:                                  # the UDP flows to watch
+    - {from: h1, to: h5, port: 5000}      # by sender, receiver and UDP destination port
+  max_hops: 8                             # default: 8, the most
+  port: 32766                             # the UDP port of the reports (default)
+```
+
+With `int`, the switches of `routing` run [`p4/ipv4-router-int`](../p4/ipv4-router-int/ipv4-router-int.p4) in place of `p4/ipv4-router`: the same routes, ECMP and ECN marking, with in-band network telemetry (INT-MD over UDP, after the INT dataplane specification 2.1, as in P4sim's `examples/p4src/int`).
+
+- The switch of the sender, the INT source, adds the INT headers to each packet of a watched flow, behind its UDP header, and marks it with DSCP 0x17.
+- Each switch on the path, the source included, adds its metadata, 16 bytes: its switch ID (switch `i`, from 0, has ID i+1), the ports the packet came in and went out on, its hop latency (from its ingress to its egress, in nanoseconds: the time in the switch and in its queue) and its queue and the packets that stayed in the queue. After `max_hops` switches, the others add nothing.
+- The switch of the receiver, the INT sink, removes the INT headers and gives the packet its DSCP back, so that the receiver gets it as it was sent. It sends a report to the collector: the packet as it arrived, with the metadata of the switches and its own, in a UDP datagram from 0.0.0.0 to the collector's address and `port`. The reports take one path, which `single-path` would take, and leave the sink through the port towards the collector, so they compete with the traffic on the way.
+- The collector, an application on the `collector` host (`P4IntCollector`, `model/p4-int-collector.h`), writes a row of [`int.csv`](#results) for each switch of each report.
+
+The flows are UDP (applications or streams) whose UDP checksum is 0, as ns-3 sends them: a switch that changes the length of a packet does not update its UDP checksum. The program takes every UDP packet with DSCP 0x17 for one with its INT headers, so the hosts should not send that DSCP themselves.
+
+The sink cannot measure its own hop latency and queue for the packet: its report leaves through another port than the packet, at once. In `int.csv` its row has its ports, and its latency and queue are empty. [`output.queue_depth`](#samples) samples the queues of the ports to the hosts.
+
 ### parallel
 
 | Key | Meaning |
@@ -351,6 +376,35 @@ A run with threads gives the results of a run without them, except where events 
 | `pcap` | `true` for a pcap file of each host, or a list of hosts (default: none) |
 | `flows` | `flows.csv` (default: `true`; `false` with `parallel.threads`, as the hosts of all threads would share one table) |
 | `queues` | `queues.csv` (default: `false`); needs a P4sim with the queue traces of the switches |
+| `queue_depth` | `queue_depth.csv`: the packets and bytes waiting at each port of the switches, every interval ([samples](#samples)); needs the queue traces |
+| `counters` | `counters.csv`: counters of the P4 programs, every interval ([samples](#samples)) |
+| `registers` | `registers.csv`: registers of the P4 programs, every interval ([samples](#samples)) |
+
+#### samples
+
+```yaml
+output:
+  queue_depth: {every: 100us}                 # each port of each switch
+  counters:
+    every: 1ms
+    names: [{name: port_tx, index: {max: 3}}] # ports 0 to 3 of ipv4-router
+    switches: [leaf1, leaf2]                  # default: all
+  registers:
+    every: 10ms
+    names: [MyEgress.max_qdepth]              # all its indexes
+```
+
+| Key | Meaning |
+|---|---|
+| `every` | the time between two samples: the runner samples at `every`, 2 × `every`, ... before the end of the simulation |
+| `switches` | the switches to sample (default: all) |
+| `names` | `counters`, `registers`: the counters or registers to read: a name as in the BMv2 JSON of the program, such as `MyEgress.max_qdepth`, or its end after a dot, such as `max_qdepth`; all its indexes, or `{name, index}` with an index or `{min, max}` |
+
+A sample of `queue_depth` has a row for each port of a switch: the packets waiting for it in all its queues at that time and their bytes (`packets`, `bytes`), and the most that waited since the sample before (`max_packets`, `max_bytes`), so that a sample misses no peak between two. The bytes of a packet are its length as it entered the switch, as in `queues.csv`. It follows the queue traces of P4sim, as `queues.csv` does, but writes a row per port and interval instead of one per packet.
+
+The runner reads counters and registers through P4sim's `P4RuntimeApi`, as a controller would. A direct counter, which counts the entries of a table, has no indexes and cannot be sampled. A sample is taken in the context of the switch, so with `parallel.threads` it runs in the thread of the switch, between its packets.
+
+The class `P4SwitchSampler` (`model/p4-sampler.h`) does this for a switch, in programs of C++ as well.
 
 ### expect
 
@@ -365,7 +419,7 @@ expect:
 
 | Key | Meaning |
 |---|---|
-| `in` | `apps`, `flows`, `streams`, `queues` or `fct`: the file `apps.csv`, `flows.csv`, `streams.csv`, `queues.csv` or `fct.csv` |
+| `in` | the results file without `.csv`: `apps`, `flows`, `streams`, `queues`, `queue_depth`, `counters`, `registers`, `int` or `fct` |
 | `where` | the rows whose columns have these values (default: all rows) |
 | `rows` | the number of these rows |
 | a column of the file | its value in each of these rows, or its mean, median, sum or a percentile over them |
@@ -401,6 +455,10 @@ The runner writes into the output folder:
 | `flows.csv` | each IPv4 flow between the hosts: packets, loss and delay |
 | `streams.csv` | with `streams`: each stream: frames, loss, reordering and delay |
 | `queues.csv` | each packet that entered, left or was dropped from the output queues of a switch |
+| `queue_depth.csv` | with `output.queue_depth`: each port of the switches at each sample: the packets and bytes waiting, and the most since the sample before |
+| `counters.csv` | with `output.counters`: each index of the counters at each sample: packets and bytes |
+| `registers.csv` | with `output.registers`: each index of the registers at each sample: its value |
+| `int.csv` | with `int`: each switch of each report of the collector |
 | `fct.csv` | with `workloads`: each flow: when it started and ended, and its slowdown |
 | `<host>.pcap` | the frames of a host |
 
@@ -411,5 +469,9 @@ The runner writes into the output folder:
 `streams.csv` has one row per stream: `stream` (its number, from 0), `name`, `from`, `to`, the frames and bytes sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, with their Ethernet headers), `lost_packets` (sent minus received by the end of the simulation), `reordered_packets` (frames that arrived after a later frame of the stream), the mean, shortest and longest delay and the mean jitter in nanoseconds, when the first frame was sent and when the last one arrived. A frame counts as sent when the host sends it, even if the queue of its device drops it; a frame that reaches several hosts (to a broadcast address) counts once at each.
 
 `queues.csv` has one row per event (`enqueue`, `dequeue`, `drop`) with the time, the switch, the port, the queue (on dequeue), the bytes of the packet, the packets in its queue and at its port, the time it spent in the queues, and BMv2's packet and copy id. These are the traces `QueueEnqueue`, `QueueDequeue` and `QueueDrop` of `P4SwitchNetDevice`: v1model and PSA switches without `EnableVoqFabric`, and PNA.
+
+`queue_depth.csv` (`time_ns,switch,port,packets,bytes,max_packets,max_bytes`), `counters.csv` (`time_ns,switch,counter,index,packets,bytes`) and `registers.csv` (`time_ns,switch,register,index,value`, the value in decimal) have one row per sample and port or index, in the order of time, then of the switches; [samples](#samples) says how they are taken.
+
+`int.csv` has a row for each switch of each report, in the order the collector got them: `time_ns` (when the collector got the report), `report` (its number, from 0), `flow` (its number in `int.flows`, from 0), `from`, `to`, `hop` (from 0, the source), `switch`, `ingress_port`, `egress_port`, `hop_latency_ns`, `queue` and `queue_packets` (the packets that stayed in the queue as the packet left it, `deq_qdepth`). The last switch, the sink, has empty `hop_latency_ns`, `queue` and `queue_packets` ([int](#int) says why). A report has fewer rows than switches on the path when `max_hops` ran out.
 
 `fct.csv` has one row per flow of the workloads, in the order they start: `flow` (its number, from 0), `workload`, `from`, `to`, `size_bytes`, `start_ns`, `end_ns` (when its last byte arrived; empty if it did not), `fct_ns`, `ideal_ns`, `slowdown` (three decimals) and `rx_bytes` (the bytes that arrived). [workloads](#workloads) says what each means.

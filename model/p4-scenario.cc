@@ -137,6 +137,8 @@ class P4ScenarioFlowLog
 
     std::map<Key, Flow> flows; ///< the flows
     bool streams{false};       ///< the scenario has streams, whose frames flows.csv leaves out
+    uint32_t intCollector{0};  ///< key int: the address of the collector
+    uint16_t intPort{0}; ///< the UDP port of its reports, which flows.csv leaves out; 0 for none
     /// The packets on their way: (source, destination, protocol, identification) => sent, in ns
     std::map<std::tuple<uint32_t, uint32_t, uint8_t, uint16_t>, int64_t> sent;
 };
@@ -342,6 +344,8 @@ Ipv4Text(uint32_t address)
 
 /// The program whose tables routing fills
 const std::string ROUTER_PROGRAM = "tools:p4/ipv4-router/ipv4-router.json";
+/// The program of routing with key int
+const std::string INT_PROGRAM = "tools:p4/ipv4-router-int/ipv4-router-int.json";
 
 /// The results that expect checks: the header line of each CSV file
 const std::map<std::string, std::string> RESULT_COLUMNS{
@@ -356,10 +360,53 @@ const std::map<std::string, std::string> RESULT_COLUMNS{
     {"queues",
      "time_ns,switch,event,port,queue,bytes,queue_depth,port_backlog,sojourn_ns,packet,copy"},
     {"fct", "flow,workload,from,to,size_bytes,start_ns,end_ns,fct_ns,ideal_ns,slowdown,rx_bytes"},
+    {"queue_depth", "time_ns,switch,port,packets,bytes,max_packets,max_bytes"},
+    {"counters", "time_ns,switch,counter,index,packets,bytes"},
+    {"registers", "time_ns,switch,register,index,value"},
+    {"int",
+     "time_ns,report,flow,from,to,hop,switch,ingress_port,egress_port,hop_latency_ns,queue,"
+     "queue_packets"},
 };
 
 /// The results files that expect checks, for the messages
-const std::string RESULT_FILES = "apps, flows, streams, queues or fct";
+const std::string RESULT_FILES =
+    "apps, flows, streams, queues, queue_depth, counters, registers, int or fct";
+
+/// A counter or register array of a P4 program
+struct ProgramArray
+{
+    std::string name; ///< its name, as in the BMv2 JSON
+    uint64_t size;    ///< its indexes
+    bool direct;      ///< a direct counter, which belongs to the entries of a table
+};
+
+/**
+ * \return the counter arrays (\p kind "counter") or the register arrays
+ * ("register") of the BMv2 JSON of a program
+ */
+std::vector<ProgramArray>
+ProgramArrays(const std::string& where, const std::string& path, const std::string& kind)
+{
+    std::ifstream in(path);
+    Json::CharReaderBuilder builder;
+    Json::Value root;
+    std::string errors;
+    if (!in || !Json::parseFromStream(builder, in, &root, &errors) || !root.isObject())
+    {
+        Fail(where, "cannot read the program " + Quote(path) + " as BMv2 JSON");
+    }
+    std::vector<ProgramArray> arrays;
+    for (const auto& array : root[kind + "_arrays"])
+    {
+        if (array.isObject() && array["name"].isString() && array["size"].isUInt64())
+        {
+            arrays.push_back({array["name"].asString(),
+                              array["size"].asUInt64(),
+                              array["is_direct"].isBool() && array["is_direct"].asBool()});
+        }
+    }
+    return arrays;
+}
 
 /// The congestion controls of key tcp and their ns-3 types
 const std::vector<std::pair<std::string, std::string>> CONGESTION_CONTROLS = {
@@ -1021,8 +1068,14 @@ LogReceived(P4ScenarioFlowLog* log, const Ipv4Header& header, Ptr<const Packet> 
     {
         return; // a frame of a stream, in streams.csv
     }
+    const P4ScenarioFlowLog::Key key = FlowKey(header, payload);
+    if (log->intPort != 0 && key.dst == log->intCollector && key.protocol == IP_UDP &&
+        key.dstPort == log->intPort)
+    {
+        return; // a report of key int, in int.csv
+    }
     int64_t now = Simulator::Now().GetNanoSeconds();
-    P4ScenarioFlowLog::Flow& flow = log->Get(FlowKey(header, payload));
+    P4ScenarioFlowLog::Flow& flow = log->Get(key);
     flow.rxPackets++;
     flow.rxBytes += payload->GetSize() + header.GetSerializedSize();
     flow.lastRx = now;
@@ -1119,11 +1172,11 @@ P4Scenario::LoadString(const std::string& json, const std::string& baseDir)
 void
 P4Scenario::Parse(const Json::Value& root)
 {
-    Fields top(root, "", {"version", "name",       "description", "seed",          "run",
-                          "stop",    "static_arp", "requires",    "link_defaults", "topology",
-                          "routing", "switches",   "hosts",       "links",         "applications",
-                          "streams", "workloads",  "tcp",         "ecn",           "parallel",
-                          "output",  "expect"});
+    Fields top(root, "", {"version",  "name",       "description", "seed",          "run",
+                          "stop",     "static_arp", "requires",    "link_defaults", "topology",
+                          "routing",  "switches",   "hosts",       "links",         "applications",
+                          "streams",  "workloads",  "tcp",         "ecn",           "int",
+                          "parallel", "output",     "expect"});
     const Json::Value& version = top.Get("version");
     if (!version.isIntegral() || !version.isUInt() || version.asUInt() != 0)
     {
@@ -1207,6 +1260,7 @@ P4Scenario::Parse(const Json::Value& root)
             Fail("routing", "expected ecmp or single-path, got " + Quote(m_routing));
         }
     }
+    m_routerProgram = top.Has("int") ? INT_PROGRAM : ROUTER_PROGRAM;
 
     // The network: as the scenario has it, or as its topology makes it
     Json::Value network(Json::objectValue);
@@ -1240,7 +1294,7 @@ P4Scenario::Parse(const Json::Value& root)
         // The hosts would ask for the MAC addresses of their gateways, and the router drops ARP
         Fail("static_arp",
              "routing needs static_arp: true, as the program of routing drops ARP (" +
-                 ROUTER_PROGRAM + ")");
+                 m_routerProgram + ")");
     }
     if (top.Has("ecn"))
     {
@@ -1254,7 +1308,7 @@ P4Scenario::Parse(const Json::Value& root)
         if (m_routing.empty())
         {
             Fail("ecn",
-                 "the program of routing marks the packets (" + ROUTER_PROGRAM +
+                 "the program of routing marks the packets (" + m_routerProgram +
                      "): give routing or a topology");
         }
     }
@@ -1263,12 +1317,27 @@ P4Scenario::Parse(const Json::Value& root)
     ParseLinks(network["links"],
                top.Has("link_defaults") ? top.Get("link_defaults")
                                         : Json::Value(Json::objectValue));
+    if (top.Has("int"))
+    {
+        ParseInt(top.Get("int"));
+    }
     if (!m_routing.empty())
     {
         ComputeRoutes();
     }
     ParseApplications(top.Has("applications") ? top.Get("applications")
                                               : Json::Value(Json::arrayValue));
+    for (uint32_t a = 0; a < m_apps.size() && m_int.on; a++)
+    {
+        const Application& app = m_apps[a];
+        if (app.to.empty() && app.protocol == "udp" && app.port == m_int.port &&
+            app.host == m_hosts[m_int.collector].name)
+        {
+            Fail(Key(Item("applications", a), "port"),
+                 "the INT collector on " + app.host + " gets its reports on UDP port " +
+                     std::to_string(m_int.port) + " (int.port)");
+        }
+    }
     ParseStreams(top.Has("streams") ? top.Get("streams") : Json::Value(Json::arrayValue));
     ParseTcp(top.Has("tcp") ? top.Get("tcp") : Json::Value(Json::objectValue));
     ParseWorkloads(top.Has("workloads") ? top.Get("workloads") : Json::Value(Json::arrayValue));
@@ -1552,7 +1621,7 @@ P4Scenario::ParseSwitches(const Json::Value& list)
                 if (fields.Has(key))
                 {
                     Fail(fields.Where(key),
-                         "routing fills the tables of its program (" + ROUTER_PROGRAM +
+                         "routing fills the tables of its program (" + m_routerProgram +
                              "); leave program and flow_table out");
                 }
             }
@@ -1560,7 +1629,7 @@ P4Scenario::ParseSwitches(const Json::Value& list)
             {
                 Fail(fields.Where("arch"), "the program of routing is a v1model program");
             }
-            sw.program = ResolvePath("routing", ROUTER_PROGRAM);
+            sw.program = ResolvePath("routing", m_routerProgram);
         }
         else
         {
@@ -1968,7 +2037,9 @@ P4Scenario::ParseApplications(const Json::Value& list)
 void
 P4Scenario::ParseOutput(const Json::Value& output)
 {
-    Fields fields(output, "output", {"dir", "pcap", "flows", "queues"});
+    Fields fields(output,
+                  "output",
+                  {"dir", "pcap", "flows", "queues", "queue_depth", "counters", "registers"});
     if (!m_outputDirSet)
     {
         m_outputDir = fields.String("dir", "p4sim-results/" + m_name);
@@ -2027,6 +2098,196 @@ P4Scenario::ParseOutput(const Json::Value& output)
              "this P4sim has no queue traces (QueueEnqueue, QueueDequeue and QueueDrop of "
              "P4SwitchNetDevice)");
     }
+    if (fields.Has("queue_depth"))
+    {
+        m_queueDepth = ParseSampling(fields.Where("queue_depth"), fields.Get("queue_depth"), "");
+        if (!HasQueueTraces())
+        {
+            Fail(fields.Where("queue_depth"),
+                 "this P4sim has no queue traces (QueueEnqueue, QueueDequeue and QueueDrop of "
+                 "P4SwitchNetDevice)");
+        }
+    }
+    if (fields.Has("counters"))
+    {
+        m_counters = ParseSampling(fields.Where("counters"), fields.Get("counters"), "counter");
+    }
+    if (fields.Has("registers"))
+    {
+        m_registers = ParseSampling(fields.Where("registers"), fields.Get("registers"), "register");
+    }
+}
+
+P4Scenario::Sampling
+P4Scenario::ParseSampling(const std::string& where,
+                          const Json::Value& value,
+                          const std::string& kind) const
+{
+    Sampling sampling;
+    Fields fields(value,
+                  where,
+                  kind.empty() ? std::vector<std::string>{"every", "switches"}
+                               : std::vector<std::string>{"every", "switches", "names"});
+    sampling.every = fields.Duration("every");
+    if (!sampling.every.IsStrictlyPositive())
+    {
+        Fail(fields.Where("every"), "must be longer than 0s");
+    }
+    if (fields.Has("switches"))
+    {
+        const Json::Value& list = fields.Get("switches");
+        if (!list.isArray() || list.empty())
+        {
+            Fail(fields.Where("switches"),
+                 "expected a list of one or more switches, got " +
+                     (list.isArray() ? std::string("an empty list") : Kind(list)));
+        }
+        for (Json::ArrayIndex i = 0; i < list.size(); i++)
+        {
+            std::string item = Item(fields.Where("switches"), i);
+            int sw = list[i].isString() ? FindSwitch(list[i].asString()) : -1;
+            if (sw < 0)
+            {
+                Fail(item, "expected the name of a switch, got " + Kind(list[i]));
+            }
+            if (std::find(sampling.switches.begin(), sampling.switches.end(), uint32_t(sw)) !=
+                sampling.switches.end())
+            {
+                Fail(item, list[i].asString() + " is in the list already");
+            }
+            sampling.switches.push_back(sw);
+        }
+    }
+    else
+    {
+        for (uint32_t s = 0; s < m_switches.size(); s++)
+        {
+            sampling.switches.push_back(s);
+        }
+    }
+    if (kind.empty())
+    {
+        return sampling;
+    }
+
+    // names: a counter or register, or {name, index} with an index or {min, max}
+    const Json::Value& names = fields.Get("names");
+    if (!names.isArray() || names.empty())
+    {
+        Fail(fields.Where("names"),
+             "expected a list of one or more " + kind + "s, got " +
+                 (names.isArray() ? std::string("an empty list") : Kind(names)));
+    }
+    std::map<std::string, std::vector<ProgramArray>> programs; // by path
+    for (uint32_t sw : sampling.switches)
+    {
+        const Switch& s = m_switches[sw];
+        auto [program, added] = programs.try_emplace(s.program);
+        if (added)
+        {
+            program->second = ProgramArrays(fields.Where("names"), s.program, kind);
+        }
+        std::vector<P4SwitchSampler::Array> arrays;
+        for (Json::ArrayIndex i = 0; i < names.size(); i++)
+        {
+            std::string item = Item(fields.Where("names"), i);
+            std::string name;
+            const Json::Value* index = nullptr;
+            if (names[i].isString())
+            {
+                name = names[i].asString();
+            }
+            else if (names[i].isObject())
+            {
+                Fields entry(names[i], item, {"name", "index"});
+                name = entry.String("name");
+                if (entry.Has("index"))
+                {
+                    index = &entry.Get("index");
+                }
+                item = entry.Where("name");
+            }
+            else
+            {
+                Fail(item,
+                     "expected the name of a " + kind + ", or {name, index}, got " +
+                         Kind(names[i]));
+            }
+            // The full name, or the end of one after a dot, as "port_tx" for
+            // "MyEgress.port_tx"
+            std::vector<const ProgramArray*> found;
+            std::vector<std::string> known;
+            for (const auto& array : program->second)
+            {
+                known.push_back(array.name);
+                if (array.name == name)
+                {
+                    found = {&array};
+                    break;
+                }
+                if (array.name.size() > name.size() &&
+                    array.name.compare(array.name.size() - name.size(), name.size(), name) == 0 &&
+                    array.name[array.name.size() - name.size() - 1] == '.')
+                {
+                    found.push_back(&array);
+                }
+            }
+            if (found.size() != 1)
+            {
+                std::string their =
+                    known.empty() ? "it has none" : "its " + kind + "s: " + Join(known);
+                Fail(item,
+                     "the program of switch " + s.name + " has " +
+                         (found.empty() ? "no " + kind + " " + Quote(name)
+                                        : "more than one " + kind + " " + Quote(name)) +
+                         " (" + their + ")");
+            }
+            const ProgramArray& array = *found[0];
+            if (array.direct)
+            {
+                Fail(item,
+                     array.name + " is a direct counter: it counts the entries of a table and "
+                                  "has no indexes to read");
+            }
+            if (array.size == 0)
+            {
+                Fail(item, array.name + " has no indexes");
+            }
+            P4SwitchSampler::Array read{array.name, 0, array.size - 1};
+            if (index != nullptr)
+            {
+                std::string at = Item(fields.Where("names"), i) + ".index";
+                if (index->isUInt64())
+                {
+                    read.first = read.last = index->asUInt64();
+                }
+                else if (index->isObject())
+                {
+                    Fields range(*index, at, {"min", "max"});
+                    read.first = range.Uint("min", UINT64_MAX, 0);
+                    read.last = range.Uint("max", UINT64_MAX, array.size - 1);
+                    if (read.first > read.last)
+                    {
+                        Fail(at, "min is above max");
+                    }
+                }
+                else
+                {
+                    Fail(at, "expected an index, or {min, max}, got " + Kind(*index));
+                }
+                if (read.last >= array.size)
+                {
+                    Fail(at,
+                         "index " + std::to_string(read.last) + " is beyond " + array.name +
+                             " of switch " + s.name + ", which has " + std::to_string(array.size) +
+                             " (0 to " + std::to_string(array.size - 1) + ")");
+                }
+            }
+            arrays.push_back(read);
+        }
+        sampling.arrays.push_back(arrays);
+    }
+    return sampling;
 }
 
 void
@@ -2124,6 +2385,20 @@ P4Scenario::ParseExpect(const Json::Value& list)
         if (file->first == "fct" && m_workloads.empty())
         {
             Fail(Key(where, "in"), "fct.csv is written only for workloads");
+        }
+        if (file->first == "int" && !m_int.on)
+        {
+            Fail(Key(where, "in"), "int.csv is written only with int");
+        }
+        for (const auto& [name, sampling] : {std::pair{"queue_depth", &m_queueDepth},
+                                             std::pair{"counters", &m_counters},
+                                             std::pair{"registers", &m_registers}})
+        {
+            if (file->first == name && !sampling->every.IsStrictlyPositive())
+            {
+                Fail(Key(where, "in"),
+                     file->first + ".csv is written only with output." + file->first);
+            }
         }
         std::vector<std::string> columns = SplitCsv(file->second);
         auto isColumn = [&columns](const std::string& name) {
@@ -2321,6 +2596,8 @@ P4Scenario::ComputeRoutes()
     std::vector<std::string> nhops(count);  // ecmp_nhop entries
     std::vector<std::string> routes(count); // ipv4_lpm entries
     std::vector<std::map<std::vector<Hop>, uint32_t>> groups(count);
+    // Key int: the port of each switch towards the collector, and the MAC address behind it
+    std::vector<std::pair<int64_t, std::string>> towards(count);
     auto forward = [this](uint32_t s, const std::string& dstMac, int64_t port) {
         return m_switches[s].routerMac + " " + dstMac + " " + std::to_string(port) + "\n";
     };
@@ -2378,6 +2655,12 @@ P4Scenario::ComputeRoutes()
                     next.push_back(hop);
                 }
             }
+            if (m_int.on && d == switchOf[m_int.collector])
+            {
+                // The reports take one path, as single-path would
+                const Hop& hop = next[d % next.size()];
+                towards[s] = {hop.port, m_switches[hop.neighbor].routerMac};
+            }
             // The action of the prefixes of d at s, and its parameters
             std::string action;
             std::string parameters;
@@ -2420,11 +2703,123 @@ P4Scenario::ComputeRoutes()
         ecn = "table_set_default ecn_threshold set_ecn_threshold " +
               std::to_string(m_ecnThreshold) + "\n";
     }
+    // Key int: the switch IDs, the report to the collector, the sinks at the ports
+    // of the hosts and the flows to watch at the switches of their senders
+    std::vector<std::string> telemetry(count);
+    if (m_int.on)
+    {
+        const Host& collector = m_hosts[m_int.collector];
+        for (const auto& [host, port] : local[switchOf[m_int.collector]])
+        {
+            if (host == m_int.collector)
+            {
+                towards[switchOf[m_int.collector]] = {port, collector.mac};
+            }
+        }
+        for (uint32_t s = 0; s < count; s++)
+        {
+            telemetry[s] = "table_set_default int_switch_id set_switch_id " +
+                           std::to_string(s + 1) + "\nmirroring_add 1 " +
+                           std::to_string(towards[s].first) +
+                           "\ntable_set_default int_report send_int_report " +
+                           m_switches[s].routerMac + " " + towards[s].second + " 0.0.0.0 " +
+                           collector.ip + " " + std::to_string(m_int.port) + "\n";
+            for (const auto& [host, port] : local[s])
+            {
+                telemetry[s] +=
+                    "table_add int_sink_ports int_sink " + std::to_string(port) + " => 1\n";
+            }
+        }
+        for (const auto& flow : m_int.flows)
+        {
+            const uint32_t s = switchOf[flow.from];
+            for (const auto& [host, port] : local[s])
+            {
+                if (host == flow.from)
+                {
+                    telemetry[s] += "table_add int_watchlist int_source " + std::to_string(port) +
+                                    " " + m_hosts[flow.from].ip + " " + m_hosts[flow.to].ip + " " +
+                                    std::to_string(flow.port) + " => " +
+                                    std::to_string(m_int.maxHops) + "\n";
+                }
+            }
+        }
+    }
     for (uint32_t s = 0; s < count; s++)
     {
         m_switches[s].routes = "# The routes of " + m_switches[s].name + " (routing: " + m_routing +
-                               ") for " + ROUTER_PROGRAM + ", made by p4sim-tools\n" + ecn +
-                               nhops[s] + routes[s];
+                               ") for " + m_routerProgram + ", made by p4sim-tools\n" + ecn +
+                               telemetry[s] + nhops[s] + routes[s];
+    }
+}
+
+void
+P4Scenario::ParseInt(const Json::Value& value)
+{
+    Fields fields(value, "int", {"collector", "port", "max_hops", "flows"});
+    if (m_routing.empty())
+    {
+        Fail("int",
+             "the program of routing adds the telemetry (" + INT_PROGRAM +
+                 "): give routing or a topology");
+    }
+    m_int.on = true;
+    auto hostOf = [this](const std::string& where, const std::string& name, const char* runs) {
+        int host = FindHost(name);
+        if (host < 0)
+        {
+            Fail(where,
+                 FindSwitch(name) >= 0 ? name + " is a switch; " + runs
+                                       : "no host named " + Quote(name));
+        }
+        return uint32_t(host);
+    };
+    m_int.collector = hostOf(fields.Where("collector"),
+                             fields.String("collector"),
+                             "the collector runs on a host");
+    m_int.port = fields.Uint("port", 65535, 32766);
+    if (m_int.port == 0)
+    {
+        Fail(fields.Where("port"), "must be 1 or more");
+    }
+    // The program has room for the metadata of 8 switches
+    m_int.maxHops = fields.Uint("max_hops", 8, 8);
+    if (m_int.maxHops == 0)
+    {
+        Fail(fields.Where("max_hops"), "must be 1 or more");
+    }
+    const Json::Value& flows = fields.Get("flows");
+    if (!flows.isArray() || flows.empty())
+    {
+        Fail(fields.Where("flows"),
+             flows.isArray() ? "expected a list of one or more flows, got an empty list"
+                             : "expected a list of flows, got " + Kind(flows));
+    }
+    for (Json::ArrayIndex i = 0; i < flows.size(); i++)
+    {
+        const std::string where = Item(fields.Where("flows"), i);
+        Fields entry(flows[i], where, {"from", "to", "port"});
+        Int::Flow flow;
+        flow.from = hostOf(entry.Where("from"), entry.String("from"), "flows run between hosts");
+        flow.to = hostOf(entry.Where("to"), entry.String("to"), "flows run between hosts");
+        if (flow.from == flow.to)
+        {
+            Fail(entry.Where("to"), "the flow goes to its own host");
+        }
+        flow.port = entry.Uint("port", 65535);
+        if (flow.port == 0)
+        {
+            Fail(entry.Where("port"), "must be 1 or more");
+        }
+        for (uint32_t j = 0; j < m_int.flows.size(); j++)
+        {
+            const Int::Flow& other = m_int.flows[j];
+            if (other.from == flow.from && other.to == flow.to && other.port == flow.port)
+            {
+                Fail(where, "watches the same packets as " + Item(fields.Where("flows"), j));
+            }
+        }
+        m_int.flows.push_back(flow);
     }
 }
 
@@ -3274,7 +3669,79 @@ P4Scenario::Build()
     BuildApplications();
     BuildStreams();
     BuildWorkloads();
+    BuildInt();
     BuildOutputs();
+}
+
+void
+P4Scenario::BuildInt()
+{
+    if (!m_int.on)
+    {
+        return;
+    }
+    for (uint32_t h = 0; h < m_hosts.size(); h++)
+    {
+        m_hostByAddress[Ipv4Address(m_hosts[h].ip.c_str()).Get()] = h;
+    }
+    m_intCollector = CreateObject<P4IntCollector>();
+    m_intCollector->SetAttribute("Port", UintegerValue(m_int.port));
+    m_hosts[m_int.collector].node->AddApplication(m_intCollector);
+    m_intCollector->SetStartTime(Seconds(0));
+    m_intCollector->TraceConnectWithoutContext("Report",
+                                               MakeCallback(&P4Scenario::IntReport, this));
+}
+
+void
+P4Scenario::IntReport(const P4IntCollector::Report& report)
+{
+    // In the context of the collector: with Unison, only its thread writes the rows
+    const int64_t now = Simulator::Now().GetNanoSeconds();
+    const uint64_t number = m_intReports++;
+    auto hostOf = [this](Ipv4Address address) {
+        auto host = m_hostByAddress.find(address.Get());
+        if (host != m_hostByAddress.end())
+        {
+            return m_hosts[host->second].name;
+        }
+        std::ostringstream text;
+        text << address;
+        return text.str();
+    };
+    std::string flow;
+    for (uint32_t f = 0; f < m_int.flows.size() && flow.empty(); f++)
+    {
+        const Int::Flow& watched = m_int.flows[f];
+        if (Ipv4Address(m_hosts[watched.from].ip.c_str()) == report.source &&
+            Ipv4Address(m_hosts[watched.to].ip.c_str()) == report.destination &&
+            watched.port == report.destinationPort)
+        {
+            flow = std::to_string(f);
+        }
+    }
+    const std::string head = std::to_string(now) + "," + std::to_string(number) + "," + flow + "," +
+                             hostOf(report.source) + "," + hostOf(report.destination) + ",";
+    for (uint32_t h = 0; h < report.hops.size(); h++)
+    {
+        const P4IntCollector::Hop& hop = report.hops[h];
+        const std::string name = hop.switchId >= 1 && hop.switchId <= m_switches.size()
+                                     ? m_switches[hop.switchId - 1].name
+                                     : std::to_string(hop.switchId);
+        std::string row = head + std::to_string(h) + "," + name + "," +
+                          std::to_string(hop.ingressPort) + "," + std::to_string(hop.egressPort) +
+                          ",";
+        // The sink's latency and queue would be those of the port to the collector
+        if (!report.exceeded && h + 1 == report.hops.size())
+        {
+            row += ",,";
+        }
+        else
+        {
+            row += std::to_string(hop.hopLatency) + "," + std::to_string(hop.queueId) + "," +
+                   std::to_string(hop.queueOccupancy);
+        }
+        m_intRows.push_back(row);
+    }
 }
 
 void
@@ -3913,6 +4380,11 @@ P4Scenario::BuildOutputs()
     {
         m_flowLog = std::make_unique<P4ScenarioFlowLog>();
         m_flowLog->streams = !m_streams.empty();
+        if (m_int.on)
+        {
+            m_flowLog->intCollector = Ipv4Address(m_hosts[m_int.collector].ip.c_str()).Get();
+            m_flowLog->intPort = m_int.port;
+        }
         for (const auto& host : m_hosts)
         {
             Ptr<Ipv4L3Protocol> ipv4 = host.node->GetObject<Ipv4L3Protocol>();
@@ -3942,6 +4414,7 @@ P4Scenario::BuildOutputs()
         }
     }
 #endif
+    BuildSamplers();
 }
 
 void
@@ -4220,6 +4693,121 @@ P4Scenario::WriteResults()
         WriteFile("queues.csv", queues.str());
     }
 #endif
+    WriteSamples();
+    if (m_int.on)
+    {
+        std::ostringstream rows;
+        rows << RESULT_COLUMNS.at("int") << "\n";
+        for (const auto& row : m_intRows)
+        {
+            rows << row << "\n";
+        }
+        WriteFile("int.csv", rows.str());
+    }
+}
+
+void
+P4Scenario::BuildSamplers()
+{
+    m_samplers.clear();
+    m_samplers.resize(m_switches.size());
+    auto sampler = [this](uint32_t sw) -> P4SwitchSampler& {
+        if (!m_samplers[sw])
+        {
+            m_samplers[sw] = std::make_unique<P4SwitchSampler>(m_switches[sw].device);
+        }
+        return *m_samplers[sw];
+    };
+    if (m_queueDepth.every.IsStrictlyPositive())
+    {
+        for (uint32_t sw : m_queueDepth.switches)
+        {
+            sampler(sw).SampleQueueDepth(m_queueDepth.every);
+        }
+    }
+    for (uint32_t i = 0; i < m_counters.switches.size(); i++)
+    {
+        sampler(m_counters.switches[i]).SampleCounters(m_counters.every, m_counters.arrays[i]);
+    }
+    for (uint32_t i = 0; i < m_registers.switches.size(); i++)
+    {
+        sampler(m_registers.switches[i]).SampleRegisters(m_registers.every, m_registers.arrays[i]);
+    }
+    for (auto& s : m_samplers)
+    {
+        if (s)
+        {
+            s->Start(m_stop);
+        }
+    }
+}
+
+void
+P4Scenario::WriteSamples()
+{
+    // The rows of all switches in the order of time, then of the switches; each
+    // sampler gives its rows in the order of time
+    auto write = [this](const std::string& file, auto rowsOf, auto text) {
+        struct Row
+        {
+            int64_t time;
+            uint32_t sw;
+            std::string line;
+        };
+
+        std::vector<Row> rows;
+        for (uint32_t sw = 0; sw < m_samplers.size(); sw++)
+        {
+            if (m_samplers[sw])
+            {
+                for (const auto& row : rowsOf(*m_samplers[sw]))
+                {
+                    rows.push_back({row.timeNs, sw, text(*m_samplers[sw], row)});
+                }
+            }
+        }
+        std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+            return a.time != b.time ? a.time < b.time : a.sw < b.sw;
+        });
+        std::ostringstream out;
+        out << RESULT_COLUMNS.at(file) << "\n";
+        for (const auto& row : rows)
+        {
+            out << row.time << "," << m_switches[row.sw].name << "," << row.line << "\n";
+        }
+        WriteFile(file + ".csv", out.str());
+    };
+    if (m_queueDepth.every.IsStrictlyPositive())
+    {
+        write(
+            "queue_depth",
+            [](const P4SwitchSampler& s) -> const auto& { return s.GetDepthRows(); },
+            [](const P4SwitchSampler&, const P4SwitchSampler::DepthRow& row) {
+                return std::to_string(row.port) + "," + std::to_string(row.packets) + "," +
+                       std::to_string(row.bytes) + "," + std::to_string(row.maxPackets) + "," +
+                       std::to_string(row.maxBytes);
+            });
+    }
+    if (m_counters.every.IsStrictlyPositive())
+    {
+        write(
+            "counters",
+            [](const P4SwitchSampler& s) -> const auto& { return s.GetCounterRows(); },
+            [](const P4SwitchSampler& s, const P4SwitchSampler::CounterRow& row) {
+                return s.GetCounters()[row.array].name + "," + std::to_string(row.index) + "," +
+                       std::to_string(row.packets) + "," + std::to_string(row.bytes);
+            });
+    }
+    if (m_registers.every.IsStrictlyPositive())
+    {
+        write(
+            "registers",
+            [](const P4SwitchSampler& s) -> const auto& { return s.GetRegisterRows(); },
+            [](const P4SwitchSampler& s, const P4SwitchSampler::RegisterRow& row) {
+                return s.GetRegisters()[row.array].name + "," + std::to_string(row.index) + "," +
+                       row.value;
+            });
+    }
 }
 
 void
@@ -4298,9 +4886,10 @@ P4Scenario::CheckResults()
                 }
                 if (!check.column.empty() && !matches(check, cell) && misses[c].count++ == 0)
                 {
-                    // A row of queues.csv by its line, the others by their first column
-                    misses[c].row = expect.file == "queues" ? "row " + std::to_string(row)
-                                                            : header[0] + " " + cells[0];
+                    // A row of a file of events or samples by its line, the others by
+                    // their first column
+                    misses[c].row = header[0] == "time_ns" ? "row " + std::to_string(row)
+                                                           : header[0] + " " + cells[0];
                     misses[c].cell = cell;
                 }
             }

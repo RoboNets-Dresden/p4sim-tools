@@ -313,6 +313,10 @@ class P4ScenarioMistakesTestCase : public TestCase
         {
             Expect(Replace(m, R"("name": "t")", R"("name": "t", "output": {"queues": true})"),
                    "output.queues: this P4sim has no queue traces");
+            Expect(Replace(m,
+                           R"("name": "t")",
+                           R"("name": "t", "output": {"queue_depth": {"every": "1ms"}})"),
+                   "output.queue_depth: this P4sim has no queue traces");
         }
         if (P4Scenario::HasUnison())
         {
@@ -445,9 +449,11 @@ class P4ScenarioMistakesTestCase : public TestCase
         Expect(Replace(m, R"("hosts")", R"("expect": {"in": "apps"}, "hosts")"),
                "expect: expected a list of checks, got a mapping");
         Expect(expect(R"({"rows": 1})"),
-               "expect[0]: missing key \"in\": apps, flows, streams, queues or fct");
+               "expect[0]: missing key \"in\": apps, flows, streams, queues, queue_depth, "
+               "counters, registers, int or fct");
         Expect(expect(R"({"in": "logs", "rows": 1})"),
-               "expect[0].in: expected apps, flows, streams, queues or fct, got \"logs\"");
+               "expect[0].in: expected apps, flows, streams, queues, queue_depth, counters, "
+               "registers, int or fct, got \"logs\"");
         Expect(expect(R"({"in": "streams", "rows": 1})"),
                "expect[0].in: streams.csv is written only for streams");
         Expect(expect(R"({"in": "queues", "rows": 1})"),
@@ -510,6 +516,83 @@ class P4ScenarioMistakesTestCase : public TestCase
                "ecn: the program of routing marks the packets");
         Expect(star(R"("ecn": {"threshold": 0})"), "ecn.threshold: must be 1 or more");
         Expect(star(R"("ecn": {})"), "ecn: missing key \"threshold\"");
+
+        // Samples of the switches (output.queue_depth, counters, registers)
+        auto output = [&star](const std::string& json) { return star(R"("output": )" + json); };
+        Expect(output(R"({"queue_depth": "100us"})"),
+               "output.queue_depth: expected a mapping, got \"100us\"");
+        Expect(output(R"({"queue_depth": {"every": "0s"}})"),
+               "output.queue_depth.every: must be longer than 0s");
+        Expect(output(R"({"queue_depth": {"every": "1ms", "names": ["x"]}})"),
+               "output.queue_depth: unknown key \"names\"");
+        Expect(output(R"({"queue_depth": {"every": "1ms", "switches": ["s9"]}})"),
+               "output.queue_depth.switches[0]: expected the name of a switch, got \"s9\"");
+        Expect(output(R"({"queue_depth": {"every": "1ms", "switches": []}})"),
+               "output.queue_depth.switches: expected a list of one or more switches, got an "
+               "empty list");
+        Expect(output(R"({"counters": {"every": "1ms"}})"),
+               "output.counters: missing key \"names\"");
+        Expect(output(R"({"counters": {"every": "1ms", "names": []}})"),
+               "output.counters.names: expected a list of one or more counters, got an empty "
+               "list");
+        Expect(output(R"({"counters": {"every": "1ms", "names": [5]}})"),
+               "output.counters.names[0]: expected the name of a counter, or {name, index}, got a "
+               "number");
+        Expect(output(R"({"counters": {"every": "1ms", "names": ["port_rx"]}})"),
+               "output.counters.names[0]: the program of switch s1 has no counter \"port_rx\" "
+               "(its counters: RouterEgress.port_tx)");
+        Expect(output(R"({"registers": {"every": "1ms", "names": ["port_tx"]}})"),
+               "output.registers.names[0]: the program of switch s1 has no register "
+               "\"port_tx\" (it has none)");
+        Expect(output(R"({"counters": {"every": "1ms", "names": [{"index": 3}]}})"),
+               "output.counters.names[0]: missing key \"name\"");
+        Expect(output(R"({"counters": {"every": "1ms", "names": [{"name": "port_tx",
+                                                                  "index": 512}]}})"),
+               "output.counters.names[0].index: index 512 is beyond RouterEgress.port_tx of "
+               "switch s1, which has 512 (0 to 511)");
+        Expect(output(R"({"counters": {"every": "1ms", "names": [{"name": "port_tx",
+                                                                  "index": {"min": 3, "max": 1}}]}})"),
+               "output.counters.names[0].index: min is above max");
+        Expect(output(R"({"counters": {"every": "1ms", "names": [{"name": "port_tx",
+                                                                  "index": "all"}]}})"),
+               "output.counters.names[0].index: expected an index, or {min, max}, got \"all\"");
+        Expect(star(R"("expect": [{"in": "queue_depth", "rows": 1}])"),
+               "expect[0].in: queue_depth.csv is written only with output.queue_depth");
+        Expect(star(R"("expect": [{"in": "registers", "rows": 1}])"),
+               "expect[0].in: registers.csv is written only with output.registers");
+
+        // INT
+        auto telemetry = [&star](const std::string& json) { return star(R"("int": )" + json); };
+        const std::string flow = R"("flows": [{"from": "h1", "to": "h2", "port": 5000}])";
+        Expect(telemetry("{" + flow + "}"), "int: missing key \"collector\"");
+        Expect(telemetry(R"({"collector": "h9", )" + flow + "}"),
+               "int.collector: no host named \"h9\"");
+        Expect(telemetry(R"({"collector": "s1", )" + flow + "}"),
+               "int.collector: s1 is a switch; the collector runs on a host");
+        Expect(telemetry(R"({"collector": "h3", "flows": []})"),
+               "int.flows: expected a list of one or more flows, got an empty list");
+        Expect(telemetry(R"({"collector": "h3", "flows": [{"from": "h1", "to": "h1",
+                                                          "port": 5000}]})"),
+               "int.flows[0].to: the flow goes to its own host");
+        Expect(telemetry(R"({"collector": "h3", "flows": [{"from": "h1", "to": "h2"}]})"),
+               "int.flows[0]: missing key \"port\"");
+        Expect(telemetry(R"({"collector": "h3", "flows": [{"from": "h1", "to": "h2", "port": 5000},
+                                                         {"from": "h1", "to": "h2", "port": 5000}]})"),
+               "int.flows[1]: watches the same packets as int.flows[0]");
+        Expect(telemetry(R"({"collector": "h3", "max_hops": 9, )" + flow + "}"),
+               "int.max_hops: 9 is too large (at most 8)");
+        Expect(telemetry(R"({"collector": "h3", "port": 0, )" + flow + "}"),
+               "int.port: must be 1 or more");
+        Expect(star(R"("int": {"collector": "h3", )" + flow + R"(},
+                       "applications": [{"type": "udp-server", "host": "h3", "port": 32766}])"),
+               "applications[0].port: the INT collector on h3 gets its reports on UDP port "
+               "32766 (int.port)");
+        Expect(Replace(MINIMAL, R"("stop")", R"("int": {"collector": "h2", "flows": [{"from": "h1",
+                                                     "to": "h2", "port": 5000}]}, "stop")"),
+               "int: the program of routing adds the telemetry "
+               "(tools:p4/ipv4-router-int/ipv4-router-int.json): give routing or a topology");
+        Expect(star(R"("expect": [{"in": "int", "rows": 1}])"),
+               "expect[0].in: int.csv is written only with int");
 
         // Workloads
         auto workloads = [&star](const std::string& json) {
@@ -2046,6 +2129,314 @@ class P4ScenarioEcnTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * Keys output.queue_depth, output.counters and output.registers: samples of the
+ * ports, counters and registers of the switches at fixed times
+ */
+class P4ScenarioSamplesTestCase : public TestCase
+{
+  public:
+    P4ScenarioSamplesTestCase()
+        : TestCase("Samples: the packets at the ports, counters and registers, every interval")
+    {
+    }
+
+  private:
+    /// \return the rows of \p file of \p dir, without the header
+    static std::vector<std::vector<std::string>> Rows(const std::string& dir,
+                                                      const std::string& file)
+    {
+        auto rows = ReadCsv(dir + "/" + file);
+        if (!rows.empty())
+        {
+            rows.erase(rows.begin());
+        }
+        return rows;
+    }
+
+    /// The incast of the ECN test, with samples of the router's queues and counter
+    void Router()
+    {
+        const bool queues = P4Scenario::HasQueueTraces();
+        std::string output = R"("output": {"counters": {"every": "1ms",
+                                    "names": [{"name": "port_tx", "index": {"max": 2}}]})";
+        output += queues ? R"(, "queue_depth": {"every": "1ms"}})" : "}";
+        P4Scenario scenario;
+        scenario.LoadString(Replace(STAR, R"("topology")", output + R"(,
+                "tcp": {"congestion": "dctcp"}, "ecn": {"threshold": 5},
+                "workloads": [{"size": 300000, "load": 0.5, "flows": 2, "pattern": "incast",
+                               "to": "h3"}],
+                "topology")"),
+                            TOOLS_DIR);
+        const std::string dir = CreateTempDirFilename("samples");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+        // h3 is on port 2 of s1; samples at 1 ms to 99 ms
+        uint32_t h3 = 2;
+        NS_TEST_ASSERT_MSG_EQ(scenario.GetSwitches()[0].ports, 3, "s1 has three ports");
+
+        auto counters = Rows(dir, "counters.csv");
+        NS_TEST_ASSERT_MSG_EQ(counters.size(), 99 * 3, "counters.csv: 99 samples of 3 indexes");
+        NS_TEST_EXPECT_MSG_EQ(counters[0][0], "1000000", "the first sample at 1 ms");
+        NS_TEST_EXPECT_MSG_EQ(counters.back()[0], "99000000", "the last at 99 ms");
+        std::vector<uint64_t> packets(3);
+        std::vector<uint64_t> bytes(3);
+        for (const auto& row : counters)
+        {
+            NS_TEST_ASSERT_MSG_EQ(row.size(), 6, "time, switch, counter, index, packets, bytes");
+            NS_TEST_EXPECT_MSG_EQ(row[1] + " " + row[2], "s1 RouterEgress.port_tx", "its name");
+            uint32_t index = std::stoul(row[3]);
+            uint64_t p = std::stoull(row[4]);
+            uint64_t b = std::stoull(row[5]);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(p, packets.at(index), "a counter only grows");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(b, bytes.at(index), "its bytes too");
+            packets[index] = p;
+            bytes[index] = b;
+        }
+        // The data of both flows left on the port of h3, with their headers
+        uint64_t data = 0;
+        for (const auto& result : scenario.GetWorkloadFlowResults())
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(result.endNs, 0, "every flow finishes");
+            data += result.rxBytes;
+        }
+        NS_TEST_EXPECT_MSG_EQ(data, 600000, "the flows brought 600000 bytes");
+        NS_TEST_EXPECT_MSG_GT(bytes[h3], data, "port 2 sent them, with their headers");
+        NS_TEST_EXPECT_MSG_LT(bytes[0] + bytes[1], bytes[h3] / 10, "ACKs left on ports 0, 1");
+
+        if (!queues)
+        {
+            return;
+        }
+        auto depth = Rows(dir, "queue_depth.csv");
+        NS_TEST_ASSERT_MSG_EQ(depth.size(), 99 * 3, "queue_depth.csv: 99 samples of 3 ports");
+        uint32_t most[3] = {0, 0, 0};
+        uint64_t mostBytes[3] = {0, 0, 0};
+        for (const auto& row : depth)
+        {
+            NS_TEST_ASSERT_MSG_EQ(row.size(),
+                                  7,
+                                  "time, switch, port, packets, bytes, max_packets, max_bytes");
+            uint32_t port = std::stoul(row[2]);
+            uint32_t now = std::stoul(row[3]);
+            uint64_t nowBytes = std::stoull(row[4]);
+            uint32_t max = std::stoul(row[5]);
+            uint64_t maxBytes = std::stoull(row[6]);
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(now, max, "the packets now are among the most");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(nowBytes, maxBytes, "their bytes too");
+            NS_TEST_EXPECT_MSG_EQ((now == 0), (nowBytes == 0), "no packets, no bytes");
+            // Frames of at most 1514 bytes, and of 54 at least (an ACK)
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(nowBytes, now * 1514ULL, "bytes of the packets");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(nowBytes, now * 54ULL, "bytes of the packets");
+            most[port] = std::max(most[port], max);
+            mostBytes[port] = std::max(mostBytes[port], maxBytes);
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(most[h3], 5, "the incast queued at the port of h3");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(mostBytes[h3], 5 * 1000ULL, "with full segments");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(most[0] + most[1], 4, "the ACKs did not queue");
+        NS_TEST_EXPECT_MSG_EQ(depth.back()[3] + " " + depth.back()[4],
+                              "0 0",
+                              "the queue is empty at the end");
+    }
+
+    /// P4sim's queueing.p4 counts the packets of each queue in a register
+    void Registers()
+    {
+        P4Scenario scenario;
+        scenario.LoadString(R"({
+          "version": 0, "name": "t", "stop": "50ms",
+          "switches": [{"name": "s1", "program": "p4sim:examples/p4src/queueing/queueing.json",
+                        "flow_table": "p4sim:examples/p4src/queueing/flowtable_0.txt"}],
+          "hosts": [{"name": "h1", "ip": "10.1.1.1/24"}, {"name": "h2", "ip": "10.1.1.2/24"}],
+          "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"}],
+          "applications": [
+            {"type": "udp-echo-server", "host": "h2", "port": 9},
+            {"type": "udp-echo-client", "host": "h1", "to": "h2", "port": 9, "packets": 3,
+             "interval": "1ms", "start": "12ms"}],
+          "output": {"registers": {"every": "10ms",
+                                   "names": [{"name": "packets", "index": 0}, "max_qdepth"]}}
+        })",
+                            TOOLS_DIR);
+        const std::string dir = CreateTempDirFilename("registers");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+        auto rows = Rows(dir, "registers.csv");
+        // At 10, 20, 30 and 40 ms: packets[0] and max_qdepth[0..7]
+        NS_TEST_ASSERT_MSG_EQ(rows.size(), 4 * 9, "registers.csv: 4 samples of 9 indexes");
+        std::vector<std::string> packets;
+        for (const auto& row : rows)
+        {
+            NS_TEST_ASSERT_MSG_EQ(row.size(), 5, "time, switch, register, index, value");
+            if (row[2] == "MyEgress.packets")
+            {
+                NS_TEST_EXPECT_MSG_EQ(row[3], "0", "only index 0 of packets");
+                packets.push_back(row[0] + ":" + row[4]);
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(row[2], "MyEgress.max_qdepth", "the other register");
+            }
+        }
+        // Three requests and their replies left through queue 0 between 12 and 15 ms
+        NS_TEST_EXPECT_MSG_EQ(Join(packets),
+                              "10000000:0 20000000:6 30000000:6 40000000:6",
+                              "packets[0] at each sample");
+    }
+
+    /// \return the texts joined by spaces
+    static std::string Join(const std::vector<std::string>& texts)
+    {
+        std::string joined;
+        for (const auto& text : texts)
+        {
+            joined += (joined.empty() ? "" : " ") + text;
+        }
+        return joined;
+    }
+
+    void DoRun() override
+    {
+        Router();
+        Registers();
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * Key int: the switches of routing add their metadata to the packets of watched
+ * UDP flows, the sinks report to the collector, and the hosts get the packets as
+ * they were sent
+ */
+class P4ScenarioIntTestCase : public TestCase
+{
+  public:
+    P4ScenarioIntTestCase()
+        : TestCase("INT: the switches on the path of a watched flow report to the collector")
+    {
+    }
+
+  private:
+    /// \return the rows of \p file of \p dir, without the header
+    static std::vector<std::vector<std::string>> Rows(const std::string& dir,
+                                                      const std::string& file)
+    {
+        auto rows = ReadCsv(dir + "/" + file);
+        if (!rows.empty())
+        {
+            rows.erase(rows.begin());
+        }
+        return rows;
+    }
+
+    /**
+     * Leaf-spine with single-path routing: h1 to h3 over spine2 and h1 to h2 on
+     * leaf1, both watched, and h2 to h3, not watched; the collector is h4
+     * \param maxHops int.max_hops
+     * \return the rows of int.csv, after checking that the servers got every packet
+     */
+    std::vector<std::vector<std::string>> Run(uint32_t maxHops)
+    {
+        P4Scenario scenario;
+        scenario.LoadString(R"({"version": 0, "name": "int", "stop": "50ms",
+          "topology": {"type": "leaf-spine", "spines": 2, "leaves": 2, "hosts_per_leaf": 2},
+          "routing": "single-path",
+          "applications": [
+            {"type": "udp-server", "host": "h3", "port": 5000},
+            {"type": "udp-server", "host": "h2", "port": 7000},
+            {"type": "udp-server", "host": "h3", "port": 6000},
+            {"type": "udp-client", "host": "h1", "to": "h3", "port": 5000, "packets": 10,
+             "interval": "1ms", "size": 200},
+            {"type": "udp-client", "host": "h1", "to": "h2", "port": 7000, "packets": 5,
+             "interval": "1ms", "size": 200},
+            {"type": "udp-client", "host": "h2", "to": "h3", "port": 6000, "packets": 5,
+             "interval": "1ms", "size": 200}],
+          "int": {"collector": "h4", "max_hops": )" +
+                                std::to_string(maxHops) + R"(,
+                  "flows": [{"from": "h1", "to": "h3", "port": 5000},
+                            {"from": "h1", "to": "h2", "port": 7000}]}
+        })",
+                            TOOLS_DIR);
+        const std::string dir = CreateTempDirFilename("int");
+        scenario.SetOutputDir(dir);
+        scenario.Build();
+        scenario.Run();
+
+        // The servers got every packet; the hosts sent and received the same bytes
+        for (const auto& row : Rows(dir, "apps.csv"))
+        {
+            if (row[1] == "udp-server")
+            {
+                NS_TEST_EXPECT_MSG_EQ(row[9] + " lost " + row[11],
+                                      (row[4] == "5000" ? "10" : "5") + std::string(" lost 0"),
+                                      "the server on port " << row[4]);
+            }
+        }
+        auto flows = Rows(dir, "flows.csv");
+        NS_TEST_EXPECT_MSG_EQ(flows.size(), 3, "flows.csv: the three flows, not the reports");
+        for (const auto& row : flows)
+        {
+            NS_TEST_EXPECT_MSG_EQ(row[10], row[8], "the INT headers left the packets");
+            NS_TEST_EXPECT_MSG_NE(row[2], "h4", "no flow to the collector");
+        }
+        return Rows(dir, "int.csv");
+    }
+
+    void DoRun() override
+    {
+        // Each hop: number, switch, ingress and egress port, and whether it has a latency
+        std::map<std::string, std::vector<std::string>> hops; // by flow
+        std::set<std::string> reports;
+        auto rows = Run(8);
+        for (const auto& row : rows)
+        {
+            NS_TEST_ASSERT_MSG_EQ(row.size(), 12, "the columns of int.csv");
+            reports.insert(row[1]);
+            hops[row[2] + " " + row[3] + ">" + row[4]].push_back(
+                row[5] + " " + row[6] + " " + row[7] + ">" + row[8] + (row[9].empty() ? "" : " t") +
+                (row[10].empty() ? "" : " q") + (row[11].empty() ? "" : " n"));
+        }
+        NS_TEST_EXPECT_MSG_EQ(reports.size(), 15, "a report for each packet of the flows");
+        NS_TEST_EXPECT_MSG_EQ(rows.size(), 10 * 3 + 5, "three hops to h3, one to h2");
+        std::string over = "0 leaf1 0>3 t q n|1 spine2 0>1 t q n|2 leaf2 3>0|";
+        std::string expected;
+        for (uint32_t i = 0; i < 10; i++)
+        {
+            expected += over;
+        }
+        std::string joined;
+        for (const auto& hop : hops["0 h1>h3"])
+        {
+            joined += hop + "|";
+        }
+        NS_TEST_EXPECT_MSG_EQ(joined, expected, "h1 to h3: leaf1, spine2, then the sink leaf2");
+        joined.clear();
+        for (const auto& hop : hops["1 h1>h2"])
+        {
+            joined += hop + "|";
+        }
+        NS_TEST_EXPECT_MSG_EQ(joined,
+                              "0 leaf1 0>1|0 leaf1 0>1|0 leaf1 0>1|0 leaf1 0>1|0 leaf1 0>1|",
+                              "h1 to h2: leaf1 is source and sink");
+        NS_TEST_EXPECT_MSG_EQ(hops.size(), 2, "no reports of the flow that is not watched");
+
+        // Two hops at most: leaf2 finds none left and adds nothing
+        rows = Run(2);
+        NS_TEST_EXPECT_MSG_EQ(rows.size(), 10 * 2 + 5, "two hops to h3, one to h2");
+        for (const auto& row : rows)
+        {
+            if (row[3] + ">" + row[4] == "h1>h3")
+            {
+                NS_TEST_EXPECT_MSG_EQ(row[6] + " " + std::to_string(row[9].empty()),
+                                      (row[5] == "0" ? "leaf1" : "spine2") + std::string(" 0"),
+                                      "hop " << row[5] << ", with its latency");
+            }
+        }
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -2072,6 +2463,8 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4FlowSizeCdfTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioWorkloadTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioEcnTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioSamplesTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioIntTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 
