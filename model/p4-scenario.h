@@ -10,6 +10,7 @@
 #define P4_SCENARIO_H
 
 #include "p4-traffic.h"
+#include "p4-workload.h"
 
 #include "ns3/application.h"
 #include "ns3/nstime.h"
@@ -52,8 +53,9 @@ class P4ScenarioError : public std::runtime_error
  * \ingroup p4sim-tools
  * A P4sim experiment that a scenario file describes (doc/scenario.md): P4
  * switches with their programs and flow tables, hosts, the links between them,
- * applications on the hosts, and the results to write. The runner
- * p4sim-scenario reads the file as JSON; python/p4sim_scenario.py converts YAML.
+ * applications, streams and workloads on the hosts, and the results to write.
+ * The runner p4sim-scenario reads the file as JSON; python/p4sim_scenario.py
+ * converts YAML.
  *
  * \code
  * P4Scenario scenario;
@@ -168,6 +170,39 @@ class P4Scenario
         int64_t lastRx{-1};      ///< when the last frame arrived
     };
 
+    /// Flows of TCP between hosts (key workloads)
+    struct Workload
+    {
+        std::string name;            ///< its name
+        std::vector<uint32_t> hosts; ///< the hosts that send and receive, by index
+        P4FlowSizeCdf sizes;         ///< the sizes of the flows
+        double load{0};              ///< of the links of the hosts, from 0 to 1
+        std::string pattern;         ///< random, permutation or incast
+        int64_t to{-1};              ///< incast: the host that all flows go to
+        uint16_t port{0};            ///< the TCP port of the receivers
+        uint64_t flows{0};           ///< the most flows; 0 for no limit
+        Time start;                  ///< when the first flow may start
+        Time stop;                   ///< no flow starts at or after it
+    };
+
+    /// A flow of a workload, after Build()
+    struct WorkloadFlow
+    {
+        uint32_t workload{0}; ///< its workload
+        uint32_t from{0};     ///< the host that sends it
+        uint32_t to{0};       ///< the host that receives it
+        uint64_t size{0};     ///< its bytes, 16 or more
+        Time start;           ///< when it opens its connection
+        int64_t idealNs{0};   ///< how long it takes alone in the network (fct.csv)
+    };
+
+    /// What a flow of a workload did, after Run()
+    struct WorkloadFlowResult
+    {
+        uint64_t rxBytes{0}; ///< the bytes that arrived
+        int64_t endNs{-1};   ///< when the last one arrived; -1 if not all did
+    };
+
     /// The outcome of a check of the results (key expect), after Run()
     struct ExpectResult
     {
@@ -223,10 +258,15 @@ class P4Scenario
     const std::vector<Link>& GetLinks() const;               ///< \return the links
     const std::vector<Application>& GetApplications() const; ///< \return the applications
     const std::vector<Stream>& GetStreams() const;           ///< \return the streams
+    const std::vector<Workload>& GetWorkloads() const;       ///< \return the workloads
+    /// \return the flows of the workloads, in the order they start, after Build()
+    const std::vector<WorkloadFlow>& GetWorkloadFlows() const;
     /// \return the result of each application, after Run()
     const std::vector<AppResult>& GetAppResults() const;
     /// \return the result of each stream, after Run()
     const std::vector<StreamResult>& GetStreamResults() const;
+    /// \return the result of each flow of the workloads, after Run()
+    const std::vector<WorkloadFlowResult>& GetWorkloadFlowResults() const;
     /// \return the files that Run() wrote, in the output folder
     const std::vector<std::string>& GetOutputFiles() const;
     /// \return the outcome of each check of key expect, after Run()
@@ -242,23 +282,26 @@ class P4Scenario
     static std::string GetToolsDir();
 
   private:
-    /// What a check of key expect compares a cell or the number of rows with
+    /// What a check of key expect compares a cell, the number of rows, or a value
+    /// of a column over the rows, such as its mean, with
     struct ExpectValue
     {
-        std::string column; ///< the column; empty for the number of rows
-        bool isText{false}; ///< a text, which the cell must equal
-        std::string text;   ///< the text, or the numbers as the message gives them
-        double min{0};      ///< the smallest number
-        double max{0};      ///< the largest number
-        bool hasMin{false}; ///< min is given
-        bool hasMax{false}; ///< max is given
+        std::string column;    ///< the column; empty for the number of rows
+        std::string aggregate; ///< mean, median, sum or p<N> of the column; empty for each cell
+        double percentile{0};  ///< p<N>, median: N
+        bool isText{false};    ///< a text, which the cell must equal
+        std::string text;      ///< the text, or the numbers as the message gives them
+        double min{0};         ///< the smallest number
+        double max{0};         ///< the largest number
+        bool hasMin{false};    ///< min is given
+        bool hasMax{false};    ///< max is given
     };
 
     /// A check of key expect
     struct Expect
     {
         std::string what;                ///< "expect[1] streams.csv where name = tenant-a"
-        std::string file;                ///< apps, flows, streams or queues
+        std::string file;                ///< apps, flows, streams, queues or fct
         std::vector<ExpectValue> select; ///< where: the rows it checks
         std::vector<ExpectValue> checks; ///< rows, then the columns
     };
@@ -271,8 +314,23 @@ class P4Scenario
     void ParseApplications(const Json::Value& list);
     void ParseOutput(const Json::Value& output);
     void ParseStreams(const Json::Value& list);
+    void ParseTcp(const Json::Value& tcp);
+    void ParseWorkloads(const Json::Value& list);
     void ParseExpect(const Json::Value& list);
     void ComputeRoutes();
+
+    /// The links and the switches between two hosts
+    struct Path
+    {
+        std::vector<uint32_t> links;    ///< the links, from the sender on
+        std::vector<uint32_t> switches; ///< the switches, from the sender on
+    };
+
+    /// \return the path from host \p from to host \p to with the fewest links, and the
+    /// shortest delay among those
+    Path HostPath(uint32_t from, uint32_t to) const;
+    /// \return how long a flow of \p bytes takes on \p path alone, in ns (fct.csv, ideal_ns)
+    int64_t IdealFlowTime(const Path& path, uint64_t bytes) const;
     std::string ResolvePath(const std::string& where, const std::string& path) const;
     int FindSwitch(const std::string& name) const; ///< \return its index, or -1
     int FindHost(const std::string& name) const;   ///< \return its index, or -1
@@ -281,8 +339,12 @@ class P4Scenario
     void BuildNodes();
     void BuildLinks();
     void BuildAddresses();
+    void BuildTcp();
+    /// Puts back the defaults of ns-3 that BuildTcp() set
+    void RestoreDefaults();
     void BuildApplications();
     void BuildStreams();
+    void BuildWorkloads();
     void BuildOutputs();
     void WriteResults();
     void CheckResults();
@@ -303,7 +365,16 @@ class P4Scenario
     bool m_flows{true};                   ///< output.flows
     bool m_queues{false};                 ///< output.queues
     std::string m_routing;                ///< routing: ecmp, single-path, or empty
+    uint32_t m_ecnThreshold{0};           ///< ecn.threshold; 0 for none
     std::string m_network;                ///< the network that the topology made, as JSON
+    std::string m_tcpCongestion;          ///< tcp.congestion: an ns-3 TypeId; empty for ns-3's
+    uint32_t m_tcpSegmentSize{0};         ///< tcp.segment_size; 0 for ns-3's
+    Time m_tcpMinRto;                     ///< tcp.min_rto; 0 for ns-3's
+    std::string m_tcpEcn;                 ///< tcp.ecn: On or Off; empty for ns-3's
+    Time m_tcpDelayedAck;                 ///< tcp.delayed_ack as a time; 0 for ns-3's
+    bool m_tcpAckEach{false};             ///< tcp.delayed_ack: false, an ACK for each segment
+    /// The defaults that BuildTcp() set, by path, with their values before
+    std::vector<std::pair<std::string, Ptr<AttributeValue>>> m_savedDefaults;
 
     std::vector<Switch> m_switches;                  ///< switches
     std::map<std::string, uint32_t> m_switchByName;  ///< switches by name
@@ -319,11 +390,15 @@ class P4Scenario
     std::vector<Ptr<P4TrafficReceiver>> m_receivers; ///< the receivers of the hosts
     /// UDP ports that get the outer UDP of a stream: (host, port), for discarding sinks
     std::vector<std::pair<uint32_t, uint16_t>> m_discards;
-    std::vector<std::string> m_outputFiles;    ///< files written
-    std::vector<Expect> m_expects;             ///< expect
-    std::vector<ExpectResult> m_expectResults; ///< their outcome, after Run()
-    bool m_loaded{false};                      ///< Load() succeeded
-    bool m_built{false};                       ///< Build() was called
+    std::vector<Workload> m_workloads;                 ///< workloads
+    std::vector<WorkloadFlow> m_workloadFlows;         ///< their flows, after Build()
+    std::vector<WorkloadFlowResult> m_workloadResults; ///< their results, after Run()
+    std::vector<Ptr<P4FlowReceiver>> m_flowReceivers;  ///< after Build()
+    std::vector<std::string> m_outputFiles;            ///< files written
+    std::vector<Expect> m_expects;                     ///< expect
+    std::vector<ExpectResult> m_expectResults;         ///< their outcome, after Run()
+    bool m_loaded{false};                              ///< Load() succeeded
+    bool m_built{false};                               ///< Build() was called
 
     std::unique_ptr<P4ScenarioFlowLog> m_flowLog;   ///< output.flows
     std::unique_ptr<P4ScenarioQueueLog> m_queueLog; ///< output.queues

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/RoboNets-Dresden/p4sim-tools/schema/scenario-v0.schema.json",
   "title": "P4sim scenario, version 0",
-  "description": "A P4sim experiment: switches, hosts, links (or a topology that makes them), applications and results (doc/scenario.md). The runner p4sim-scenario checks more than this schema: names that links and applications use, ports, addresses, and the attributes of the switches.",
+  "description": "A P4sim experiment: switches, hosts, links (or a topology that makes them), applications, streams, workloads and results (doc/scenario.md). The runner p4sim-scenario checks more than this schema: names that links and applications use, ports, addresses, and the attributes of the switches.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "stop"],
@@ -13,6 +13,7 @@
   "if": {"anyOf": [{"required": ["routing"]}, {"required": ["topology"]}]},
   "then": {"properties": {"static_arp": {"const": true}, "switches": {"items": {"not": {"anyOf": [{"required": ["program"]}, {"required": ["flow_table"]}]}, "properties": {"arch": {"const": "v1model"}}}}}},
   "else": {"properties": {"switches": {"items": {"required": ["program"]}}}},
+  "dependentSchemas": {"ecn": {"if": {"not": {"required": ["topology"]}}, "then": {"required": ["routing"]}}},
   "properties": {
     "version": {"const": 0, "description": "The version of the scenario format: 0"},
     "name": {"$ref": "#/$defs/name", "description": "The name of the scenario (default: scenario)"},
@@ -36,6 +37,26 @@
     "links": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/link"}},
     "applications": {"type": "array", "items": {"$ref": "#/$defs/application"}},
     "streams": {"type": "array", "items": {"$ref": "#/$defs/stream"}, "description": "Frames of headers that the hosts send and count (doc/scenario.md, Streams)"},
+    "workloads": {"type": "array", "items": {"$ref": "#/$defs/workload"}, "description": "Flows of TCP between hosts, with sizes from a distribution, for a load of their links (doc/scenario.md, workloads)"},
+    "tcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "TCP of all hosts; a key left out keeps the default of ns-3",
+      "properties": {
+        "congestion": {"enum": ["newreno", "cubic", "dctcp", "bbr"], "description": "The congestion control (default: ns-3's, cubic)"},
+        "segment_size": {"type": "integer", "minimum": 1, "maximum": 1448, "description": "Bytes of data in a segment (default: ns-3's, 536)"},
+        "min_rto": {"$ref": "#/$defs/time", "description": "The shortest retransmission timeout (default: ns-3's, 1s)"},
+        "ecn": {"type": "boolean", "description": "ECN with classic TCP (default: ns-3's, off; dctcp uses it always)"},
+        "delayed_ack": {"oneOf": [{"const": false}, {"$ref": "#/$defs/time"}], "description": "How long a receiver holds the ACK of a lone segment, or false for an ACK for each segment (default: ns-3's, 200ms); shorter than min_rto"}
+      }
+    },
+    "ecn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["threshold"],
+      "description": "The program of routing marks ECN-capable packets with CE from this depth of a queue on",
+      "properties": {"threshold": {"type": "integer", "minimum": 1, "maximum": 524287, "description": "Packets in the queue of the port as the packet enters it"}}
+    },
     "parallel": {
       "type": "object",
       "additionalProperties": false,
@@ -286,6 +307,43 @@
          "then": {"required": ["to"], "propertyNames": {"enum": ["type", "host", "to", "port", "size", "bytes", "start", "stop"]}}}
       ]
     },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["load"],
+      "oneOf": [{"required": ["cdf"]}, {"required": ["size"]}],
+      "if": {"required": ["pattern"], "properties": {"pattern": {"const": "incast"}}},
+      "then": {"required": ["to"]},
+      "else": {"not": {"required": ["to"]}},
+      "properties": {
+        "name": {"$ref": "#/$defs/name", "description": "default: workload<n>"},
+        "hosts": {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}, "description": "The hosts that send and receive (default: all)"},
+        "cdf": {"type": "string", "minLength": 1, "description": "The sizes of the flows: web-search, data-mining, or a file of a CDF"},
+        "size": {"type": "integer", "minimum": 1, "description": "The size of every flow, in bytes"},
+        "load": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "The share of the link of each sender (incast: of the receiver) that the flows fill"},
+        "pattern": {"enum": ["random", "permutation", "incast"], "description": "Who sends to whom (default: random)"},
+        "to": {"$ref": "#/$defs/name", "description": "incast: the host that all flows go to"},
+        "port": {"$ref": "#/$defs/appPort", "description": "The TCP port of the receivers (default: 7000 + n)"},
+        "flows": {"type": "integer", "minimum": 1, "description": "The most flows (default: no limit)"},
+        "start": {"$ref": "#/$defs/time"},
+        "stop": {"$ref": "#/$defs/time", "description": "No flow starts at or after it (default: stop of the scenario)"}
+      }
+    },
+    "expectAmount": {"oneOf": [{"type": "number"}, {"$ref": "#/$defs/expectRange"}]},
+    "expectColumn": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "min and max for each row, and the mean, median, sum or a percentile such as p99 of the column over the rows",
+      "properties": {
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "mean": {"$ref": "#/$defs/expectAmount"},
+        "median": {"$ref": "#/$defs/expectAmount"},
+        "sum": {"$ref": "#/$defs/expectAmount"}
+      },
+      "patternProperties": {"^p[0-9]+(\\.[0-9]+)?$": {"$ref": "#/$defs/expectAmount"}}
+    },
     "expectRange": {
       "type": "object",
       "additionalProperties": false,
@@ -297,11 +355,11 @@
       "required": ["in"],
       "description": "A check of a results file: the rows that where picks (default: all) and their number, or the values of their columns",
       "properties": {
-        "in": {"enum": ["apps", "flows", "streams", "queues"], "description": "apps.csv, flows.csv, streams.csv or queues.csv"},
-        "where": {"type": "object", "minProperties": 1, "additionalProperties": {"type": ["number", "string"]}, "description": "The rows to check: columns and their values"},
+        "in": {"enum": ["apps", "flows", "streams", "queues", "fct"], "description": "apps.csv, flows.csv, streams.csv, queues.csv or fct.csv"},
+        "where": {"type": "object", "minProperties": 1, "additionalProperties": {"oneOf": [{"type": "number"}, {"type": "string"}, {"$ref": "#/$defs/expectRange"}]}, "description": "The rows to check: columns and their values, or {min, max}"},
         "rows": {"oneOf": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/expectRange"}], "description": "The number of rows"}
       },
-      "additionalProperties": {"oneOf": [{"type": "number"}, {"type": "string"}, {"$ref": "#/$defs/expectRange"}], "description": "A column: its value in each row, or {min, max}"},
+      "additionalProperties": {"oneOf": [{"type": "number"}, {"type": "string"}, {"$ref": "#/$defs/expectColumn"}], "description": "A column: its value in each row, or {min, max}, or its mean, median, sum or percentile over the rows"},
       "anyOf": [
         {"required": ["rows"]},
         {"required": ["where"], "minProperties": 3},
@@ -319,7 +377,10 @@
                   "properties": {"where": {"propertyNames": {"enum": ["stream", "name", "from", "to", "tx_packets", "tx_bytes", "rx_packets", "rx_bytes", "lost_packets", "reordered_packets", "delay_mean_ns", "delay_min_ns", "delay_max_ns", "jitter_mean_ns", "first_tx_ns", "last_rx_ns"]}}}}},
         {"if": {"required": ["in"], "properties": {"in": {"const": "queues"}}},
          "then": {"propertyNames": {"enum": ["in", "where", "rows", "time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]},
-                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]}}}}}
+                  "properties": {"where": {"propertyNames": {"enum": ["time_ns", "switch", "event", "port", "queue", "bytes", "queue_depth", "port_backlog", "sojourn_ns", "packet", "copy"]}}}}},
+        {"if": {"required": ["in"], "properties": {"in": {"const": "fct"}}},
+         "then": {"propertyNames": {"enum": ["in", "where", "rows", "flow", "workload", "from", "to", "size_bytes", "start_ns", "end_ns", "fct_ns", "ideal_ns", "slowdown", "rx_bytes"]},
+                  "properties": {"where": {"propertyNames": {"enum": ["flow", "workload", "from", "to", "size_bytes", "start_ns", "end_ns", "fct_ns", "ideal_ns", "slowdown", "rx_bytes"]}}}}}
       ]
     }
   }

@@ -1,0 +1,45 @@
+# DCTCP in a leaf-spine network: flows of the web search workload at half load.
+#
+#   spine1   spine2              each leaf has a link to each spine, 10 Gbps
+#   leaf1    leaf2
+#   h1 .. h4 h5 .. h8            10 Gbps, 10.0.<leaf>.0/24
+#
+# Each host opens TCP connections to random other hosts, one after another at
+# random times, for half the rate of its link. The sizes of the flows follow the
+# web search workload of the DCTCP paper (cdf/web-search.txt): most flows are
+# short, most bytes are in long flows. The hosts run DCTCP, and the router of
+# p4sim-tools marks a packet with CE when 20 packets or more wait in its queue.
+#
+# fct.csv has a row for each flow: when it started and ended, and its slowdown,
+# its time over the time it would take alone in the network.
+#
+#   python3 contrib/p4sim-tools/python/p4sim_scenario.py run \
+#       contrib/p4sim-tools/examples/scenarios/dctcp-web-search.yaml
+
+version: 0
+name: dctcp-web-search
+stop: 200ms
+
+topology:
+  type: leaf-spine
+  spines: 2
+  leaves: 2
+  hosts_per_leaf: 4
+  host_links: {rate: 10Gbps, delay: 1us}
+  switch_links: {rate: 10Gbps, delay: 1us}
+routing: ecmp
+
+# A short retransmission timeout, as in data centers; a receiver then sends its
+# ACKs at once (doc/scenario.md#tcp)
+tcp: {congestion: dctcp, segment_size: 1448, min_rto: 5ms, delayed_ack: false}
+ecn: {threshold: 20}
+
+workloads:
+  - {name: web, cdf: web-search, load: 0.5, flows: 40, stop: 100ms}
+
+# What the example shows, checked after the run (doc/scenario.md#expect)
+expect:
+  # Every flow ends, and none is faster than alone
+  - {in: fct, rows: 40, end_ns: {min: 0}, slowdown: {min: 1}}
+  # Most flows are as fast as alone; a few wait behind others
+  - {in: fct, slowdown: {median: {max: 1.5}, p99: {max: 100}}}

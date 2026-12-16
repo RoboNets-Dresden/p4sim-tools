@@ -6,7 +6,10 @@
  * Authors: Mingyu Ma <mingyu.ma@tu-dresden.de>
  */
 
+#include "ns3/internet-module.h"
 #include "ns3/p4-scenario.h"
+#include "ns3/p4-switch-net-device.h"
+#include "ns3/p4-workload.h"
 #include "ns3/packet.h"
 #include "ns3/random-variable-stream.h"
 #include "ns3/test.h"
@@ -18,6 +21,7 @@
 #include <iterator>
 #include <json/json.h>
 #include <map>
+#include <set>
 #include <sstream>
 
 using namespace ns3;
@@ -43,6 +47,14 @@ const std::string MINIMAL = R"({
   "switches": [{"name": "s1", "program": "p4sim:examples/p4src/hello/hello.json"}],
   "hosts": ["h1", "h2"],
   "links": [{"from": "h1", "to": "s1"}, {"from": "h2", "to": "s1"}]
+})";
+
+/// Three hosts on a switch with routing, for workloads and ecn
+const std::string STAR = R"({
+  "version": 0,
+  "name": "t",
+  "stop": "100ms",
+  "topology": {"type": "star", "hosts": 3, "host_links": {"rate": "10Gbps", "delay": "1us"}}
 })";
 
 /// \return \p text with \p from replaced by \p to; \p from must be in it
@@ -433,9 +445,9 @@ class P4ScenarioMistakesTestCase : public TestCase
         Expect(Replace(m, R"("hosts")", R"("expect": {"in": "apps"}, "hosts")"),
                "expect: expected a list of checks, got a mapping");
         Expect(expect(R"({"rows": 1})"),
-               "expect[0]: missing key \"in\": apps, flows, streams or queues");
+               "expect[0]: missing key \"in\": apps, flows, streams, queues or fct");
         Expect(expect(R"({"in": "logs", "rows": 1})"),
-               "expect[0].in: expected apps, flows, streams or queues, got \"logs\"");
+               "expect[0].in: expected apps, flows, streams, queues or fct, got \"logs\"");
         Expect(expect(R"({"in": "streams", "rows": 1})"),
                "expect[0].in: streams.csv is written only for streams");
         Expect(expect(R"({"in": "queues", "rows": 1})"),
@@ -455,19 +467,175 @@ class P4ScenarioMistakesTestCase : public TestCase
                "expect[0].where: apps.csv has no column \"name\" (app, type, host,");
         Expect(expect(R"({"in": "apps", "where": {}, "rows": 1})"),
                "expect[0].where: give a column and its value, or leave where out for all rows");
-        Expect(expect(R"({"in": "apps", "where": {"lost": {"min": 1}}, "rows": 1})"),
-               "expect[0].where.lost: expected a number or a text, got a mapping");
+        Expect(expect(R"({"in": "apps", "where": {"lost": true}, "rows": 1})"),
+               "expect[0].where.lost: expected a number, a text, or {min, max}, got true");
         Expect(expect(R"({"in": "apps", "rows": "many"})"),
                "expect[0].rows: expected a number, or {min, max}, got \"many\"");
         Expect(expect(R"({"in": "apps", "lost": {"least": 1}})"),
-               "expect[0].lost: unknown key \"least\" (known keys: min, max)");
-        Expect(expect(R"({"in": "apps", "lost": {}})"), "expect[0].lost: give min, max or both");
+               "expect[0].lost: unknown key \"least\": expected min and max for each row, or "
+               "mean, median, sum or a percentile such as p99 of the column");
+        Expect(expect(R"({"in": "apps", "lost": {}})"),
+               "expect[0].lost: give min, max, mean, median, sum or a percentile such as p99");
         Expect(expect(R"({"in": "apps", "lost": {"min": 2, "max": 1}})"),
                "expect[0].lost: min is above max");
         Expect(expect(R"({"in": "apps", "lost": {"max": "2"}})"),
                "expect[0].lost.max: expected a number, got \"2\"");
         Expect(expect(R"({"in": "apps", "lost": true})"),
                "expect[0].lost: expected a number, a text, or {min, max}, got true");
+        Expect(expect(R"({"in": "apps", "lost": {"p100": 1}})"),
+               "expect[0].lost.p100: a percentile p<N> has N above 0 and below 100");
+        Expect(expect(R"({"in": "apps", "lost": {"mean": {"least": 1}}})"),
+               "expect[0].lost.mean: unknown key \"least\"");
+        Expect(expect(R"({"in": "fct", "rows": 1})"),
+               "expect[0].in: fct.csv is written only for workloads");
+
+        // TCP and ECN
+        auto star = [](const std::string& json) {
+            return Replace(STAR, R"("topology")", json + R"(, "topology")");
+        };
+        Expect(star(R"("tcp": {"congestion": "vegas"})"),
+               "tcp.congestion: expected newreno, cubic, dctcp or bbr, got \"vegas\"");
+        Expect(star(R"("tcp": {"segment_size": 1449})"),
+               "tcp.segment_size: 1449 is too large (at most 1448)");
+        Expect(star(R"("tcp": {"min_rto": "5ms"})"),
+               "tcp.min_rto: the shortest retransmission timeout (5ms) must be longer than the "
+               "delay of an ACK (200ms)");
+        Expect(star(R"("tcp": {"min_rto": "5ms", "delayed_ack": "5ms"})"),
+               "tcp.min_rto: the shortest retransmission timeout (5ms) must be longer than the "
+               "delay of an ACK (5ms)");
+        Expect(star(R"("tcp": {"delayed_ack": true})"),
+               "tcp.delayed_ack: expected false or a time such as 1ms, got true");
+        Expect(star(R"("tcp": {"ecn": "on"})"), "tcp.ecn: expected true or false, got \"on\"");
+        Expect(Replace(m, R"("hosts")", R"("ecn": {"threshold": 10}, "hosts")"),
+               "ecn: the program of routing marks the packets");
+        Expect(star(R"("ecn": {"threshold": 0})"), "ecn.threshold: must be 1 or more");
+        Expect(star(R"("ecn": {})"), "ecn: missing key \"threshold\"");
+
+        // Workloads
+        auto workloads = [&star](const std::string& json) {
+            return star(R"("workloads": [)" + json + "]");
+        };
+        Expect(workloads(R"({"load": 0.5})"), "workloads[0]: give cdf or size, one of them");
+        Expect(workloads(R"({"size": 1000, "cdf": "web-search", "load": 0.5})"),
+               "workloads[0]: give cdf or size, one of them");
+        Expect(workloads(R"({"size": 15, "load": 0.5})"),
+               "workloads[0].size: must be 16 or more: each flow starts with a header");
+        Expect(workloads(R"({"cdf": "websearch", "load": 0.5})"),
+               "workloads[0].cdf: no distribution named \"websearch\" (data-mining, web-search)");
+        Expect(workloads(R"({"cdf": "./websearch.txt", "load": 0.5})"),
+               "workloads[0].cdf: no file ");
+        Expect(workloads(R"({"size": 1000})"), "workloads[0]: missing key \"load\"");
+        Expect(workloads(R"({"size": 1000, "load": 1.5})"),
+               "workloads[0].load: expected a number above 0 and at most 1");
+        Expect(workloads(R"({"size": 1000, "load": 0})"),
+               "workloads[0].load: expected a number above 0 and at most 1");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "pattern": "all-to-all"})"),
+               "workloads[0].pattern: expected random, permutation or incast, got \"all-to-all\"");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "pattern": "incast"})"),
+               "workloads[0]: missing key \"to\"");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "pattern": "incast", "to": "h9"})"),
+               "workloads[0].to: no host named \"h9\"");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "to": "h1"})"),
+               "workloads[0].to: only incast sends all flows to one host");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "hosts": ["h1"]})"),
+               "workloads[0].hosts: a workload needs two hosts or more");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "hosts": ["h1", "s1"]})"),
+               "workloads[0].hosts[1]: s1 is a switch; flows run between hosts");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "hosts": ["h1", "h2", "h1"]})"),
+               "workloads[0].hosts[2]: h1 is in the list already");
+        Expect(workloads(R"({"size": 1000, "load": 0.5, "pattern": "incast", "to": "h3",
+                             "hosts": ["h1", "h2"]})"),
+               "workloads[0].to: h3 is not one of the hosts of the workload");
+        Expect(workloads(R"({"size": 1000, "load": 0.1}, {"size": 1000, "load": 0.1,
+                             "port": 7000})"),
+               "workloads[1].port: workloads[0] has TCP port 7000; give each workload a port");
+        Expect(workloads(R"({"size": 1000, "load": 0.1, "flows": 0})"),
+               "workloads[0].flows: must be 1 or more");
+        Expect(workloads(R"({"size": 1000, "load": 0.1, "start": "100ms"})"),
+               "workloads[0].start: the simulation stops before");
+        Expect(workloads(R"({"size": 1000, "load": 0.1, "start": "10ms", "stop": "10ms"})"),
+               "workloads[0].stop: the workload stops before it starts");
+        Expect(workloads(R"({"name": "w", "size": 1000, "load": 0.1},
+                            {"name": "w", "size": 1000, "load": 0.1})"),
+               "workloads[1].name: another workload has the name \"w\"");
+        Expect(Replace(workloads(R"({"size": 1000, "load": 0.1})"),
+                       R"("workloads")",
+                       R"("applications": [{"type": "packet-sink", "host": "h2", "port": 7000,
+                                            "protocol": "tcp"}], "workloads")"),
+               "workloads[0]: applications[0] listens on TCP port 7000 of h2; give the workload");
+        Expect(Replace(STAR, R"("topology")", R"("workloads": {}, "topology")"),
+               "workloads: expected a list of workloads, got a mapping");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * The sizes of flows: a CDF from a file, its mean, and the sizes it gives
+ */
+class P4FlowSizeCdfTestCase : public TestCase
+{
+  public:
+    P4FlowSizeCdfTestCase()
+        : TestCase("P4FlowSizeCdf reads a CDF, and interpolates its sizes linearly")
+    {
+    }
+
+  private:
+    void ExpectError(const std::string& text, const std::string& message)
+    {
+        std::string error;
+        try
+        {
+            P4FlowSizeCdf::Parse(text);
+        }
+        catch (const std::invalid_argument& e)
+        {
+            error = e.what();
+        }
+        NS_TEST_EXPECT_MSG_EQ(error, message, "the mistake in " << text);
+    }
+
+    void DoRun() override
+    {
+        // The files of cdf/: means from their points (the size between two points is uniform)
+        std::map<std::string, double> means{{"web-search", 1711250}, {"data-mining", 12658198.6}};
+        for (const auto& [name, mean] : means)
+        {
+            std::ifstream in(TOOLS_DIR + "/cdf/" + name + ".txt");
+            std::ostringstream text;
+            text << in.rdbuf();
+            P4FlowSizeCdf cdf = P4FlowSizeCdf::Parse(text.str());
+            NS_TEST_EXPECT_MSG_EQ_TOL(cdf.Mean(), mean, 0.5, name << ": the mean");
+            NS_TEST_EXPECT_MSG_EQ(cdf.GetPoints().front().probability, 0, name);
+        }
+
+        P4FlowSizeCdf cdf = P4FlowSizeCdf::Parse("# bytes probability\n"
+                                                 "1000 0.5   # half of them have 1000\n"
+                                                 "\n"
+                                                 "3000 0.75\n"
+                                                 "3e3 1\n");
+        NS_TEST_EXPECT_MSG_EQ(cdf.GetPoints().size(), 3, "comments and empty lines");
+        NS_TEST_EXPECT_MSG_EQ_TOL(cdf.Mean(), 0.5 * 1000 + 0.25 * 2000 + 0.25 * 3000, 1e-9, "mean");
+        NS_TEST_EXPECT_MSG_EQ(cdf.Sample(0), 1000, "the first point holds its probability");
+        NS_TEST_EXPECT_MSG_EQ(cdf.Sample(0.5), 1000, "at the first point");
+        NS_TEST_EXPECT_MSG_EQ(cdf.Sample(0.625), 2000, "half way to the second");
+        NS_TEST_EXPECT_MSG_EQ(cdf.Sample(0.8), 3000, "a step up: the size of the point");
+        NS_TEST_EXPECT_MSG_EQ(cdf.Sample(1), 3000, "the largest");
+        NS_TEST_EXPECT_MSG_EQ(P4FlowSizeCdf::Parse("0 0\n10 1\n").Sample(0), 1, "at least 1 byte");
+        P4FlowSizeCdf fixed = P4FlowSizeCdf::Fixed(5000);
+        NS_TEST_EXPECT_MSG_EQ(fixed.Sample(0.3), 5000, "a fixed size");
+        NS_TEST_EXPECT_MSG_EQ_TOL(fixed.Mean(), 5000, 1e-9, "its mean");
+
+        ExpectError("", "no points: expected lines of bytes and a probability");
+        ExpectError("# only a comment\n", "no points: expected lines of bytes and a probability");
+        ExpectError("100 0.5\n", "the last probability is not 1");
+        ExpectError("100\n", "line 1: expected bytes and a probability, got 1 values");
+        ExpectError("100 0.5 7\n", "line 1: expected bytes and a probability, got 3 values");
+        ExpectError("100 half\n", "line 1: \"half\" is not a number");
+        ExpectError("100 0.5\n50 1\n", "line 2: the size is below the one before");
+        ExpectError("100 0.5\n200 0.4\n", "line 2: the probability is below the one before");
+        ExpectError("-1 0\n", "line 1: a size is 0 or more, got -1");
+        ExpectError("10 1.5\n", "line 1: a probability is between 0 and 1, got 1.5");
     }
 };
 
@@ -1614,6 +1782,270 @@ class P4ScenarioExpectTestCase : public TestCase
 
 /**
  * \ingroup p4sim-tools-tests
+ * Workloads: the flows that Build() makes for each pattern, their ideal times,
+ * and what Run() reports of them
+ */
+class P4ScenarioWorkloadTestCase : public TestCase
+{
+  public:
+    P4ScenarioWorkloadTestCase()
+        : TestCase("workloads: flows by pattern, ideal times, fct.csv and checks over the rows")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // Flows of one segment and of two, and an incast of 100 kB flows to h3
+        const std::string json = Replace(STAR, R"("topology")", R"("tcp": {"segment_size": 1448},
+            "workloads": [
+              {"name": "one", "size": 1448, "load": 0.01, "flows": 6},
+              {"name": "two", "size": 2896, "load": 0.01, "flows": 6, "pattern": "permutation"},
+              {"name": "in", "size": 100000, "load": 0.2, "flows": 8, "pattern": "incast",
+               "to": "h3", "start": "10ms", "stop": "60ms"}],
+            "expect": [
+              {"in": "fct", "rows": 20, "slowdown": {"min": 1}},
+              {"in": "fct", "where": {"workload": "in"},
+               "size_bytes": {"sum": 800000, "mean": 100000, "median": 100000,
+                              "p99": {"min": 100000, "max": 100000}}},
+              {"in": "fct", "where": {"size_bytes": {"max": 2896}}, "rows": 12},
+              {"in": "fct", "where": {"workload": "one"}, "fct_ns": {"mean": {"max": 1}}}],
+            "topology")");
+        auto segmentSize = []() {
+            TypeId::AttributeInformation info;
+            TcpSocket::GetTypeId().LookupAttributeByName("SegmentSize", &info);
+            return DynamicCast<const UintegerValue>(info.initialValue)->Get();
+        };
+        const uint32_t before = segmentSize();
+        P4Scenario scenario;
+        scenario.LoadString(json, TOOLS_DIR);
+        scenario.SetOutputDir(CreateTempDirFilename("workloads"));
+        scenario.Build();
+        NS_TEST_EXPECT_MSG_EQ(segmentSize(), 1448, "tcp.segment_size: the default for the run");
+
+        const auto& flows = scenario.GetWorkloadFlows();
+        NS_TEST_ASSERT_MSG_EQ(flows.size(), 20, "the flows that key flows allows");
+        const std::vector<uint64_t> sizes{1448, 2896, 100000};
+        std::map<uint32_t, uint32_t> count;
+        std::map<uint32_t, uint32_t> receiverOf;
+        std::map<int64_t, std::set<uint32_t>> incast;
+        for (uint32_t i = 0; i < flows.size(); i++)
+        {
+            const auto& flow = flows[i];
+            count[flow.workload]++;
+            NS_TEST_EXPECT_MSG_EQ(flow.size, sizes[flow.workload], "flow " << i << ": its size");
+            NS_TEST_EXPECT_MSG_NE(flow.from, flow.to, "flow " << i << ": not to itself");
+            if (i > 0)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(flow.start, flows[i - 1].start, "in order of start");
+            }
+            if (flow.workload == 1)
+            {
+                auto [known, added] = receiverOf.emplace(flow.from, flow.to);
+                NS_TEST_EXPECT_MSG_EQ(known->second, flow.to, "permutation: one receiver each");
+            }
+            if (flow.workload == 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(flow.to, 2, "incast: all flows to h3");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(flow.start, MilliSeconds(10), "incast: from start");
+                NS_TEST_EXPECT_MSG_LT(flow.start, MilliSeconds(60), "incast: before stop");
+                incast[flow.start.GetNanoSeconds()].insert(flow.from);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(count[0], 6, "flows of workload one");
+        NS_TEST_EXPECT_MSG_EQ(count[1], 6, "flows of workload two");
+        NS_TEST_EXPECT_MSG_EQ(count[2], 8, "flows of workload in");
+        std::set<uint32_t> receivers;
+        for (const auto& [from, to] : receiverOf)
+        {
+            receivers.insert(to);
+        }
+        NS_TEST_EXPECT_MSG_EQ(receivers.size(), receiverOf.size(), "permutation: one sender each");
+        NS_TEST_EXPECT_MSG_EQ(incast.size(), 4, "incast: four times, h1 and h2 at once");
+        for (const auto& [start, from] : incast)
+        {
+            NS_TEST_EXPECT_MSG_EQ(from.size(), 2, "incast at " << start << " ns: h1 and h2");
+        }
+
+        // Alone, a flow takes the handshake and its data on a path of two links of
+        // 1 us and the switch: three times one way, its first packet over both
+        // links, and each further packet at 10 Gb/s; a packet has 66 bytes of
+        // TCP (with timestamps), IPv4 and Ethernet around its data
+        TimeValue pipeline;
+        int64_t switchNs =
+            scenario.GetSwitches()[0].device->GetAttributeFailSafe("PipelineDelay", pipeline)
+                ? pipeline.Get().GetNanoSeconds()
+                : 0;
+        auto wireNs = [](uint64_t data) { return (data + 66) * 8 / 10.0; };
+        for (const auto& flow : flows)
+        {
+            uint64_t first = std::min<uint64_t>(flow.size, 1448);
+            uint64_t rest = flow.size - first;
+            double ns = 3 * (2000 + switchNs) + 2 * wireNs(first) + (rest / 1448) * wireNs(1448) +
+                        (rest % 1448 ? wireNs(rest % 1448) : 0);
+            NS_TEST_EXPECT_MSG_EQ(flow.idealNs,
+                                  std::llround(ns),
+                                  "the ideal time of " << flow.size << " bytes");
+        }
+        auto oneSegment = std::find_if(flows.begin(), flows.end(), [](const auto& flow) {
+            return flow.workload == 0;
+        });
+        NS_TEST_EXPECT_MSG_EQ(oneSegment->idealNs,
+                              std::llround(6000 + 3 * switchNs + 2 * 1211.2),
+                              "one segment: 1514 bytes at 10 Gb/s, 1211.2 ns on each link");
+
+        scenario.Run();
+        NS_TEST_EXPECT_MSG_EQ(segmentSize(), before, "the default as before, after Run()");
+        const auto& results = scenario.GetWorkloadFlowResults();
+        NS_TEST_ASSERT_MSG_EQ(results.size(), flows.size(), "a result for each flow");
+        double fastest = 1e9;
+        for (uint32_t i = 0; i < flows.size(); i++)
+        {
+            NS_TEST_EXPECT_MSG_EQ(results[i].rxBytes, flows[i].size, "flow " << i << ": all bytes");
+            int64_t fct = results[i].endNs - flows[i].start.GetNanoSeconds();
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(fct, flows[i].idealNs, "flow " << i << ": not below ideal");
+            if (flows[i].workload == 0)
+            {
+                fastest = std::min(fastest, double(fct) / flows[i].idealNs);
+            }
+        }
+        // The frames of the handshake take time on the links too, not in the ideal
+        NS_TEST_EXPECT_MSG_LT(fastest, 1.1, "a flow of one segment alone: close to its ideal");
+
+        auto rows = ReadCsv(scenario.GetOutputDir() + "/fct.csv");
+        NS_TEST_ASSERT_MSG_EQ(rows.size(), 21, "fct.csv: a header and a row for each flow");
+        std::ostringstream header;
+        for (uint32_t c = 0; c < rows[0].size(); c++)
+        {
+            header << (c ? "," : "") << rows[0][c];
+        }
+        NS_TEST_EXPECT_MSG_EQ(header.str(),
+                              "flow,workload,from,to,size_bytes,start_ns,end_ns,fct_ns,ideal_ns,"
+                              "slowdown,rx_bytes",
+                              "the columns of fct.csv");
+        const auto& last = rows[20];
+        NS_TEST_EXPECT_MSG_EQ(last[Column(rows, "flow")], "19", "flow");
+        NS_TEST_EXPECT_MSG_EQ(last[Column(rows, "workload")],
+                              (std::vector<std::string>{"one", "two", "in"})[flows[19].workload],
+                              "workload");
+        NS_TEST_EXPECT_MSG_EQ(last[Column(rows, "to")],
+                              scenario.GetHosts()[flows[19].to].name,
+                              "to");
+        int64_t fct = results[19].endNs - flows[19].start.GetNanoSeconds();
+        NS_TEST_EXPECT_MSG_EQ(last[Column(rows, "fct_ns")], std::to_string(fct), "fct_ns");
+        std::ostringstream slowdown;
+        slowdown << std::fixed << std::setprecision(3) << double(fct) / flows[19].idealNs;
+        NS_TEST_EXPECT_MSG_EQ(last[Column(rows, "slowdown")], slowdown.str(), "slowdown");
+
+        // Checks over the rows: sum, mean, median and percentiles, and where with a range
+        const auto& checks = scenario.GetExpectResults();
+        NS_TEST_ASSERT_MSG_EQ(checks.size(), 4, "one outcome per check");
+        NS_TEST_EXPECT_MSG_EQ(checks[0].holds, true, checks[0].reason);
+        NS_TEST_EXPECT_MSG_EQ(checks[1].holds, true, checks[1].reason);
+        NS_TEST_EXPECT_MSG_EQ(checks[2].holds, true, checks[2].reason);
+        NS_TEST_EXPECT_MSG_EQ(checks[2].what,
+                              "expect[2] fct.csv where size_bytes at most 2896",
+                              "a range in where");
+        NS_TEST_EXPECT_MSG_EQ(checks[3].holds, false, "the mean is above 1 ns");
+        NS_TEST_EXPECT_MSG_NE(checks[3].reason.find("fct_ns mean is "),
+                              std::string::npos,
+                              checks[3].reason);
+        NS_TEST_EXPECT_MSG_NE(checks[3].reason.find(" over 6 rows, expected at most 1"),
+                              std::string::npos,
+                              checks[3].reason);
+
+        // The same scenario again in this program: the same flows
+        P4Scenario again;
+        again.LoadString(json, TOOLS_DIR);
+        again.SetOutputDir(CreateTempDirFilename("workloads-again"));
+        again.Build();
+        const auto& flowsAgain = again.GetWorkloadFlows();
+        NS_TEST_ASSERT_MSG_EQ(flowsAgain.size(), flows.size(), "the same number of flows");
+        for (uint32_t i = 0; i < flows.size(); i++)
+        {
+            NS_TEST_EXPECT_MSG_EQ(flowsAgain[i].from, flows[i].from, "flow " << i);
+            NS_TEST_EXPECT_MSG_EQ(flowsAgain[i].to, flows[i].to, "flow " << i);
+            NS_TEST_EXPECT_MSG_EQ(flowsAgain[i].start, flows[i].start, "flow " << i);
+        }
+        // Without Run(), its events and nodes stay: away with them
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
+ * Key ecn: the program of routing marks ECN-capable packets in a full queue
+ */
+class P4ScenarioEcnTestCase : public TestCase
+{
+  public:
+    P4ScenarioEcnTestCase()
+        : TestCase("ecn: ipv4-router marks ECT packets with CE from the threshold on")
+    {
+    }
+
+  private:
+    /// Counts the packets with CE that arrive at a host
+    static void CountCe(uint32_t* count, const Ipv4Header& header, Ptr<const Packet>, uint32_t)
+    {
+        if (header.GetEcn() == Ipv4Header::ECN_CE)
+        {
+            (*count)++;
+        }
+    }
+
+    /// \return the packets with CE at h3, the receiver of an incast of h1 and h2.
+    /// With marks the queue stays short, and every flow finishes. Without, the
+    /// queue overflows, and a flow may wait for a timeout of 1 s (ns-3.39)
+    uint32_t MarkedPackets(const std::string& keys, bool marks)
+    {
+        P4Scenario scenario;
+        scenario.LoadString(Replace(STAR, R"("topology")", keys + R"(, "workloads": [
+                {"size": 300000, "load": 0.5, "flows": 2, "pattern": "incast", "to": "h3"}],
+                "topology")"),
+                            TOOLS_DIR);
+        scenario.SetOutputDir(CreateTempDirFilename("ecn"));
+        scenario.Build();
+        uint32_t count = 0;
+        scenario.GetHosts()[2].node->GetObject<Ipv4L3Protocol>()->TraceConnectWithoutContext(
+            "LocalDeliver",
+            MakeBoundCallback(&CountCe, &count));
+        scenario.Run();
+        for (const auto& result : scenario.GetWorkloadFlowResults())
+        {
+            if (marks)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(result.endNs, 0, keys << ": every flow finishes");
+            }
+        }
+        return count;
+    }
+
+    void DoRun() override
+    {
+        NS_TEST_EXPECT_MSG_GT(MarkedPackets(R"("tcp": {"congestion": "dctcp"},
+                                               "ecn": {"threshold": 5})",
+                                            true),
+                              0,
+                              "DCTCP sends ECT: marked from 5 packets in the queue on");
+        NS_TEST_EXPECT_MSG_GT(MarkedPackets(R"("tcp": {"congestion": "newreno", "ecn": true},
+                                               "ecn": {"threshold": 5})",
+                                            true),
+                              0,
+                              "classic ECN sends ECT too");
+        NS_TEST_EXPECT_MSG_EQ(MarkedPackets(R"("tcp": {"congestion": "dctcp"})", false),
+                              0,
+                              "no threshold: no marks");
+        NS_TEST_EXPECT_MSG_EQ(MarkedPackets(R"("tcp": {"congestion": "newreno"},
+                                               "ecn": {"threshold": 5})",
+                                            false),
+                              0,
+                              "TCP without ECN: its packets are not ECT, not marked");
+    }
+};
+
+/**
+ * \ingroup p4sim-tools-tests
  * The tests of p4sim-tools
  */
 class P4simToolsTestSuite : public TestSuite
@@ -1637,6 +2069,9 @@ class P4simToolsTestSuite : public TestSuite
         AddTestCase(new P4StreamReorderTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4StreamParserTestCase, P4SIM_TOOLS_QUICK);
         AddTestCase(new P4ScenarioExpectTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4FlowSizeCdfTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioWorkloadTestCase, P4SIM_TOOLS_QUICK);
+        AddTestCase(new P4ScenarioEcnTestCase, P4SIM_TOOLS_QUICK);
     }
 };
 

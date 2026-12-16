@@ -20,9 +20,12 @@
 #include "ns3/command-line.h"
 #include "ns3/p4-scenario.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <vector>
 
 using namespace ns3;
 
@@ -34,6 +37,25 @@ std::string
 Count(int64_t value)
 {
     return value < 0 ? "-" : std::to_string(value);
+}
+
+/// The median and the 99th percentile of \p values (nearest rank) for the table; "-" for none
+std::pair<std::string, std::string>
+MedianAnd99(std::vector<double> values, int precision)
+{
+    if (values.empty())
+    {
+        return {"-", "-"};
+    }
+    std::sort(values.begin(), values.end());
+    auto at = [&values, precision](double p) {
+        auto rank = int64_t(std::ceil(p / 100 * values.size()));
+        std::ostringstream text;
+        text << std::fixed << std::setprecision(precision)
+             << values[std::clamp<int64_t>(rank - 1, 0, values.size() - 1)];
+        return text.str();
+    };
+    return {at(50), at(99)};
 }
 
 } // namespace
@@ -78,6 +100,9 @@ main(int argc, char* argv[])
                   << (scenario.GetStreams().empty()
                           ? ""
                           : std::to_string(scenario.GetStreams().size()) + " streams, ")
+                  << (scenario.GetWorkloads().empty()
+                          ? ""
+                          : std::to_string(scenario.GetWorkloads().size()) + " workloads, ")
                   << scenario.GetStopTime().GetSeconds() << " s"
                   << (scenario.GetThreads() > 0
                           ? ", " + std::to_string(scenario.GetThreads()) + " threads"
@@ -134,6 +159,43 @@ main(int argc, char* argv[])
                       << result.rxPackets << std::setw(10)
                       << int64_t(result.txPackets) - int64_t(result.rxPackets) << std::setw(13)
                       << (result.rxPackets > 0 ? delay.str() : "-") << "\n";
+        }
+    }
+    const auto& workloads = scenario.GetWorkloads();
+    if (!workloads.empty())
+    {
+        // Per workload: its flows, those that finished, and the median and 99th
+        // percentile of the FCT and the slowdown of those
+        const auto& flows = scenario.GetWorkloadFlows();
+        const auto& flowResults = scenario.GetWorkloadFlowResults();
+        std::cout << "\n  #  workload                          flows  finished   FCT median (us)"
+                     "      p99   slowdown median      p99\n";
+        for (uint32_t w = 0; w < workloads.size(); w++)
+        {
+            uint64_t count = 0;
+            std::vector<double> fct;
+            std::vector<double> slowdown;
+            for (uint32_t i = 0; i < flows.size(); i++)
+            {
+                if (flows[i].workload != w)
+                {
+                    continue;
+                }
+                count++;
+                if (flowResults[i].endNs >= 0)
+                {
+                    double ns = flowResults[i].endNs - flows[i].start.GetNanoSeconds();
+                    fct.push_back(ns / 1000);
+                    slowdown.push_back(ns / flows[i].idealNs);
+                }
+            }
+            auto [fctMedian, fct99] = MedianAnd99(fct, 1);
+            auto [slowdownMedian, slowdown99] = MedianAnd99(slowdown, 2);
+            std::cout << std::setw(3) << w << "  " << std::left << std::setw(30)
+                      << workloads[w].name << std::right << std::setw(9) << count << std::setw(10)
+                      << fct.size() << std::setw(18) << fctMedian << " " << std::setw(8) << fct99
+                      << std::setw(18) << slowdownMedian << " " << std::setw(8) << slowdown99
+                      << "\n";
         }
     }
     std::cout << "\nresults in " << scenario.GetOutputDir() << ":";

@@ -199,8 +199,59 @@ class SchemaTest(TempFiles):
                   "  - {in: flows, lost_packets: 0, delay_mean_ns: {max: 30000}}\n"
                   "  - {in: streams, where: {name: a, from: h1}, rows: 1}\n"
                   "  - {in: queues, where: {switch: s1, event: drop, port: 1},\n"
-                  "     rows: {min: 1, max: 10}}\n")
+                  "     rows: {min: 1, max: 10}}\n"
+                  "  - {in: flows, where: {delay_mean_ns: {min: 100}},\n"
+                  "     delay_max_ns: {p99: 5000, p99.9: {max: 6000}, sum: {min: 1}}}\n")
         self.assertTrue(self.check(HELLO + expect))
+
+    def test_workloads(self):
+        star = "version: 0\nstop: 100ms\ntopology: {type: star, hosts: 4}\n"
+        workloads = ("tcp: {congestion: dctcp, segment_size: 1448, min_rto: 5ms,\n"
+                     "      delayed_ack: false}\n"
+                     "ecn: {threshold: 20}\n"
+                     "workloads:\n"
+                     "  - {name: web, cdf: web-search, load: 0.5, hosts: [h1, h2, h3]}\n"
+                     "  - {size: 100000, load: 0.2, pattern: incast, to: h4, flows: 30,\n"
+                     "     port: 8000, start: 10ms, stop: 50ms}\n"
+                     "  - {cdf: ./sizes.txt, load: 0.1, pattern: permutation}\n"
+                     "expect:\n"
+                     "  - {in: fct, where: {workload: web, size_bytes: {max: 100000}},\n"
+                     "     slowdown: {p99: {max: 10}, median: {max: 2}, min: 1}}\n"
+                     "  - {in: fct, end_ns: {mean: {max: 1e9}}, rx_bytes: {sum: {min: 1}}}\n")
+        self.assertTrue(self.check(star + workloads))
+        self.assertTrue(self.check(star + "tcp: {delayed_ack: 1ms, ecn: true}\n"))
+
+    def test_workload_mistakes(self):
+        star = "version: 0\nstop: 100ms\ntopology: {type: star, hosts: 4}\n"
+        def workload(text):
+            return star + "workloads: [" + text + "]\n"
+        cases = [
+            (workload("{load: 0.5}"), r"workloads\[0\]: .* is not valid under any of"),
+            (workload("{size: 1000, cdf: web-search, load: 0.5}"),
+             r"workloads\[0\]: .* is valid under each of"),
+            (workload("{size: 1000}"), r"workloads\[0\]: 'load' is a required property"),
+            (workload("{size: 1000, load: 0}"),
+             r"workloads\[0\].load: 0 is less than or equal to the minimum of 0"),
+            (workload("{size: 1000, load: 2}"),
+             r"workloads\[0\].load: 2 is greater than the maximum of 1"),
+            (workload("{size: 1000, load: 0.5, pattern: incast}"),
+             r"workloads\[0\]: 'to' is a required property"),
+            (workload("{size: 1000, load: 0.5, to: h1}"), r"workloads\[0\]: .* should not be valid"),
+            (workload("{size: 1000, load: 0.5, pattern: all}"),
+             r"workloads\[0\].pattern: 'all' is not one of"),
+            (workload("{size: 1000, load: 0.5, hosts: [h1]}"),
+             r"workloads\[0\].hosts: \['h1'\] (is too short|should have at least 2 items)"),
+            (star + "tcp: {congestion: vegas}\n", r"tcp.congestion: 'vegas' is not one of"),
+            (star + "tcp: {delayed_ack: true}\n", r"tcp.delayed_ack: True is not valid under any of"),
+            (star + "tcp: {segment_size: 9000}\n",
+             r"tcp.segment_size: 9000 is greater than the maximum of 1448"),
+            (star + "ecn: {threshold: 0}\n", r"ecn.threshold: 0 is less than the minimum of 1"),
+            (HELLO + "ecn: {threshold: 20}\n", r"^s.yaml: 'routing' is a required property"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(tool.ScenarioError, message):
+                    self.check(text)
 
     def test_expect_mistakes(self):
         def expect(text):
@@ -215,8 +266,15 @@ class SchemaTest(TempFiles):
             (expect("{in: flows, where: {src_host: h1}}"),
              r"expect\[0\]: .* is not valid under any of"),
             (expect("{in: flows, lost_packets: {least: 1}}"),
-             r"expect\[0\].lost_packets: .*\('least' was unexpected\)"),
+             r"expect\[0\].lost_packets: 'least' does not match any of the regexes"),
             (expect("{in: flows, rows: -1}"), r"expect\[0\].rows: -1 is less than the minimum of 0"),
+            (expect("{in: flows, lost_packets: {p100x: 1}}"),
+             r"expect\[0\].lost_packets: 'p100x' does not match any of the regexes"),
+            (expect("{in: flows, lost_packets: {mean: {least: 1}}}"),
+             r"expect\[0\].lost_packets.mean: .*\('least' was unexpected\)"),
+            (expect("{in: fct, where: {name: a}, rows: 1}"), r"expect\[0\].where: 'name' is not one of"),
+            (expect("{in: flows, where: {src_host: {least: 1}}, rows: 1}"),
+             r"expect\[0\].where.src_host: .*\('least' was unexpected\)"),
         ]
         for text, message in cases:
             with self.subTest(message=message):
@@ -233,7 +291,7 @@ class ColumnsTest(unittest.TestCase):
         runner = {}
         for name, literals in re.findall(r'\{"(\w+)",\s*((?:"[^"]*"\s*)+)\}', block):
             runner[name] = "".join(re.findall(r'"([^"]*)"', literals)).split(",")
-        self.assertEqual(sorted(runner), ["apps", "flows", "queues", "streams"])
+        self.assertEqual(sorted(runner), ["apps", "fct", "flows", "queues", "streams"])
         expect = json.loads(tool.SCHEMA.read_text(encoding="utf-8"))["$defs"]["expect"]
         self.assertEqual(sorted(expect["properties"]["in"]["enum"]), sorted(runner))
         for rule in expect["allOf"]:

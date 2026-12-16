@@ -94,6 +94,9 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `routing` | | `ecmp` or `single-path`: the switches route IPv4 with the program of p4sim-tools (default: `ecmp` with `topology`, else none) |
 | `applications` | | the applications |
 | `streams` | | frames of the headers you choose that hosts send, and count where they arrive |
+| `workloads` | | TCP flows between hosts, with sizes from a distribution, for a load of their links |
+| `tcp` | | the TCP of the hosts: congestion control, segment size, timeouts, ECN |
+| `ecn` | | with `routing`: the switches mark packets with CE from a depth of their queues on |
 | `parallel` | | a run with several threads |
 | `output` | | the results to write |
 | `expect` | | checks of the results, after the run |
@@ -123,7 +126,7 @@ A host is a name, or a mapping:
 | `mac` | | its MAC address (default: `00:00:00:00:00:<i>` for the i-th host, in hex) |
 | `gateway` | | `{ip, mac}`: its default gateway, in its network, and the gateway's MAC address |
 
-A host has one link, to a switch.
+A host has one link, to a switch. Its device has a queue of 100 packets, and in front of it ns-3's default queue disc, `FqCoDelQueueDisc`, as `Ipv4AddressHelper` gives a device: IPv4 packets wait in the queue disc while the queue of the device is full.
 
 ### links
 
@@ -170,7 +173,7 @@ With `routing`, the switches run [`p4/ipv4-router`](../p4/ipv4-router/ipv4-route
 - The routes follow the shortest paths, counted in links between switches. Where there are several next switches, `ecmp` spreads the flows over them by a hash of their addresses, protocol and ports (`ecmp_select` and `ecmp_nhop`); `single-path` takes one of them, chosen by the destination switch, so that the destinations spread over the paths.
 - Switch `i` (from 0, in the order of the switches) has the MAC address `00:00:00:01:HH:LL` with `HHLL` = i+1 in hex. A switch sets the source MAC address of a packet to its own and the destination to that of the next switch or the host, and decreases the TTL; it drops a packet with TTL 1 or less, ARP, and IPv4 that it has no route for. Routing therefore needs `static_arp: true`, the default.
 
-The runner writes the tables to `tables/<switch>.txt` in the results, as `simple_switch_CLI` commands, and the switches load them from there.
+The runner writes the tables to `tables/<switch>.txt` in the results, as `simple_switch_CLI` commands, and the switches load them from there. With [`ecn`](#ecn), they start with `table_set_default ecn_threshold set_ecn_threshold <threshold>`.
 
 ### applications
 
@@ -253,6 +256,82 @@ The frames reach the P4 program as they are, and its parser decides what the swi
 
 A program that acts on a header must parse it: its parser selects the header by the value that the stream writes before it (EtherType, IP protocol or UDP port), and extracts its fields with the widths and in the order of the stream. The streams pack the fields most significant bit first, as P4 extracts them. The defaults before `vlan`, `ipv4` and `vxlan` are the standard values; before `custom`, the stream gives the value that the parser expects. Nothing checks that a stream and a parser agree: a frame that the parser reads otherwise goes where the program sends it, and `streams.csv` counts it as lost unless it reaches the host. [basic-tunnel.yaml](../examples/scenarios/basic-tunnel.yaml) shows both with P4sim's `basic_tunnel.p4`: a header of its own after the EtherType its parser selects is forwarded by its `dst_id`; the same header after another EtherType is not.
 
+### workloads
+
+A workload is a series of TCP flows between hosts: each flow is a connection that sends a number of bytes and closes. The sizes come from a distribution, and the flows start at random times, so that they fill a share of the links of the hosts. [`fct.csv`](#results) has a row for each flow: when it started and ended, and its slowdown.
+
+```yaml
+workloads:
+  - name: web                 # default: workload1, workload2, ...
+    cdf: web-search           # or size: 100000
+    load: 0.5                 # half the rate of the link of each sender
+    hosts: [h1, h2, h3, h4]   # default: all
+    pattern: random           # or permutation, incast
+    flows: 1000               # the most flows
+    start: 10ms
+    stop: 100ms
+```
+
+| Key | | Meaning |
+|---|---|---|
+| `name` | | its name (default: `workload<n>`, from 1) |
+| `hosts` | | the hosts that send and receive, two or more (default: all) |
+| `cdf`, `size` | one of them | the sizes of the flows: a distribution, or one size in bytes, 16 or more |
+| `load` | required | above 0 and at most 1: the share of the link of each sender that its flows fill on average; with `incast`, of the link of `to` |
+| `pattern` | | who sends to whom: `random` (default): each flow from a sender to any other host of the workload; `permutation`: each host sends to one other host and receives from one, the same in the whole run; `incast`: all other hosts send a flow to `to` at once |
+| `to` | with `incast` | the host that all flows go to |
+| `port` | | the TCP port of the receivers (default: 7000 + n, for workload n from 0) |
+| `flows` | | the most flows (default: no limit) |
+| `start`, `stop` | | no flow starts before `start` (default: `0s`) or at or after `stop` (default: the end of the simulation) |
+
+The flows of a sender (with `incast`, the rounds) start at the times of a Poisson process: the times between two are exponential, with the mean that gives the load, the mean size × 8 / (`load` × the rate of the link). The sizes, times and peers come from ns-3's random streams 2²⁰ + 4n, 2²⁰ + 4n + 1 and 2²⁰ + 4n + 2 for workload n, so they depend only on `seed`, `run` and the place of the workload in the list. The runner makes all flows before the run.
+
+`cdf` names a distribution of p4sim-tools, in [`cdf/`](../cdf):
+
+| Name | Flows of | Mean |
+|---|---|---|
+| `web-search` | the web search cluster in the DCTCP paper (Alizadeh et al., SIGCOMM 2010) | 1.7 MB |
+| `data-mining` | the data mining cluster in the VL2 paper (Greenberg et al., SIGCOMM 2009) | 12.7 MB |
+
+Both are the files `DCTCP_CDF` and `VL2_CDF` of [datacenter/empirical-traffic-gen](https://github.com/datacenter/empirical-traffic-gen) (Apache-2.0), as pFabric and later work use them. A `cdf` with a `.` in it is a path to a file of your own, such as `./sizes.txt`: on each line a size in bytes and the share of the flows of that size or less, and `#` starts a comment.
+
+```
+# bytes  probability
+0        0
+10000    0.5
+1e6      1
+```
+
+Neither the sizes nor the probabilities decrease, and the last probability is 1. Between two points the sizes are uniform; the first point is one size with its probability.
+
+A flow is a TCP connection from a port of the sender to `port` of the receiver. Its first 16 bytes say which flow it is (its number, its size, and `0x50344c46`, "P4FL"), the other bytes are zeros. The flow time (`fct_ns`) runs from when the sender opens the connection until the last byte reaches the receiver, with the handshake. `ideal_ns` is the time of the flow alone in the network: three times the delay of its path one way (SYN, SYN-ACK, data; the delays of the links and `PipelineDelay` of the switches), its first packet on each link, and its other packets at the rate of the slowest link, each with the headers of TCP, IPv4 and Ethernet, and the framing of the link. It leaves out the SYN and SYN-ACK on the links, and slow start. `slowdown` is `fct_ns` / `ideal_ns`. The path is one with the fewest links, then the shortest delay; with ECMP, the paths of a leaf-spine network or a fat tree have the same links and delays.
+
+[dctcp-web-search.yaml](../examples/scenarios/dctcp-web-search.yaml) runs the web search workload over a leaf-spine network with DCTCP.
+
+### tcp
+
+The TCP of all hosts, for workloads and TCP applications. A key that the scenario leaves out keeps the default of ns-3. The runner sets the defaults for the run, and puts back the values they had after it.
+
+| Key | Meaning |
+|---|---|
+| `congestion` | `newreno`, `cubic`, `dctcp` or `bbr` (default: ns-3's, `cubic`) |
+| `segment_size` | the bytes of data in a segment, at most 1448 (default: ns-3's, 536) |
+| `min_rto` | the shortest retransmission timeout (default: ns-3's, `1s`) |
+| `delayed_ack` | how long a receiver holds the ACK of a lone segment, or `false` for an ACK for each segment (default: ns-3's, `200ms`, and an ACK for every second segment) |
+| `ecn` | `true`: ECN with `newreno`, `cubic` or `bbr` (default: ns-3's, `false`); `dctcp` uses ECN always |
+
+`min_rto` must be longer than `delayed_ack`: a sender with a window of one segment waits for its ACK, which the receiver holds until the delayed ACK times out, so the sender would retransmit the segment each time and stay at one segment. For a short `min_rto`, as in data centers, give `delayed_ack: false` or a shorter time. A lost SYN or SYN-ACK waits for ns-3's `ConnTimeout`, 3 s.
+
+1448 bytes fill an Ethernet frame of 1514 bytes with TCP (32 bytes with its timestamps), IPv4 (20) and Ethernet (14).
+
+### ecn
+
+```yaml
+ecn: {threshold: 20}
+```
+
+With `routing`, the router of p4sim-tools marks a packet that is ECN-capable (ECT(0) or ECT(1)) with CE when `threshold` packets or more wait in the queue of its port as it enters (`enq_qdepth` of v1model), as the switches of DCTCP do. `threshold` is 1 to 524287. Without `ecn`, the router marks nothing. The hosts send ECN-capable packets with `tcp.congestion: dctcp` or `tcp.ecn: true`.
+
 ### parallel
 
 | Key | Meaning |
@@ -262,7 +341,7 @@ A program that acts on a header must parse it: its parser selects the header by 
 
 The runner partitions the network with P4sim's `P4MtpHelper::Partition(lookahead, P2P_AND_ETHERNET_LINKS)`. `output.flows` is false then; `streams.csv` works with threads.
 
-A run with threads gives the results of a run without them, except where events happen at the same time: their order may differ. Two packets that reach a full queue at the same time are an example: which one is dropped depends on that order. Senders that start at the same instant and send at multiples of one interval cause such ties; start one of them a little later, as [two-switches.yaml](../examples/scenarios/two-switches.yaml) does.
+A run with threads gives the results of a run without them, except where events happen at the same time: their order may differ. Two packets that reach a full queue at the same time are an example: which one is dropped depends on that order. Senders that start at the same instant and send at multiples of one interval cause such ties; start one of them a little later, as [two-switches.yaml](../examples/scenarios/two-switches.yaml) does. TCP flows of workloads meet at queues at the same nanosecond now and then, a segment and an ACK say: with threads, their flows, sizes, starts and bytes are the same, and their end times may differ a little.
 
 ### output
 
@@ -286,14 +365,20 @@ expect:
 
 | Key | Meaning |
 |---|---|
-| `in` | `apps`, `flows`, `streams` or `queues`: the file `apps.csv`, `flows.csv`, `streams.csv` or `queues.csv` |
+| `in` | `apps`, `flows`, `streams`, `queues` or `fct`: the file `apps.csv`, `flows.csv`, `streams.csv`, `queues.csv` or `fct.csv` |
 | `where` | the rows whose columns have these values (default: all rows) |
 | `rows` | the number of these rows |
-| a column of the file | its value in each of these rows |
+| a column of the file | its value in each of these rows, or its mean, median, sum or a percentile over them |
 
-A value is a number, a text, or a range `{min: ..., max: ...}` with one or both ends; `where` takes numbers and texts. A number matches a cell with that number, a text a cell with that text. An empty cell, such as what a server sent in `apps.csv`, matches no number. A check of a column holds when each of its rows has the value, and does not hold when there are no rows.
+A value is a number, a text, or a range `{min: ..., max: ...}` with one or both ends. A number matches a cell with that number, a text a cell with that text. An empty cell, such as what a server sent in `apps.csv`, matches no number. A check of a column holds when each of its rows has the value, and does not hold when there are no rows.
 
-The runner checks the keys before the run: the file must be written (`flows` needs `output.flows`, `queues` needs `output.queues: true`, `streams` needs streams), and the columns must be those of the file. After the run, it says how many checks hold and why the others do not, and exits with 3 if one does not hold:
+Over the rows, a column takes `mean`, `median`, `sum`, and percentiles such as `p99` or `p99.9` (above 0 and below 100, by nearest rank), each with a number or a range, next to `min` and `max` for each row. These skip empty cells, such as the end of a flow that did not end, and do not hold when no cell has a number:
+
+```yaml
+  - {in: fct, where: {size_bytes: {max: 100000}}, slowdown: {p99: {max: 10}, median: {max: 2}}}
+```
+
+The runner checks the keys before the run: the file must be written (`flows` needs `output.flows`, `queues` needs `output.queues: true`, `streams` needs streams, `fct` needs workloads), and the columns must be those of the file. After the run, it says how many checks hold and why the others do not, and exits with 3 if one does not hold:
 
 ```
 expect: 4 of 5 checks hold
@@ -316,6 +401,7 @@ The runner writes into the output folder:
 | `flows.csv` | each IPv4 flow between the hosts: packets, loss and delay |
 | `streams.csv` | with `streams`: each stream: frames, loss, reordering and delay |
 | `queues.csv` | each packet that entered, left or was dropped from the output queues of a switch |
+| `fct.csv` | with `workloads`: each flow: when it started and ended, and its slowdown |
 | `<host>.pcap` | the frames of a host |
 
 `apps.csv` leaves a cell empty where an application does not count: a server does not count what it sends.
@@ -325,3 +411,5 @@ The runner writes into the output folder:
 `streams.csv` has one row per stream: `stream` (its number, from 0), `name`, `from`, `to`, the frames and bytes sent and received (`tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, with their Ethernet headers), `lost_packets` (sent minus received by the end of the simulation), `reordered_packets` (frames that arrived after a later frame of the stream), the mean, shortest and longest delay and the mean jitter in nanoseconds, when the first frame was sent and when the last one arrived. A frame counts as sent when the host sends it, even if the queue of its device drops it; a frame that reaches several hosts (to a broadcast address) counts once at each.
 
 `queues.csv` has one row per event (`enqueue`, `dequeue`, `drop`) with the time, the switch, the port, the queue (on dequeue), the bytes of the packet, the packets in its queue and at its port, the time it spent in the queues, and BMv2's packet and copy id. These are the traces `QueueEnqueue`, `QueueDequeue` and `QueueDrop` of `P4SwitchNetDevice`: v1model and PSA switches without `EnableVoqFabric`, and PNA.
+
+`fct.csv` has one row per flow of the workloads, in the order they start: `flow` (its number, from 0), `workload`, `from`, `to`, `size_bytes`, `start_ns`, `end_ns` (when its last byte arrived; empty if it did not), `fct_ns`, `ideal_ns`, `slowdown` (three decimals) and `rx_bytes` (the bytes that arrived). [workloads](#workloads) says what each means.

@@ -33,9 +33,11 @@ build_lib(
   SOURCE_FILES
     model/p4-scenario.cc
     model/p4-traffic.cc
+    model/p4-workload.cc
   HEADER_FILES
     model/p4-scenario.h
     model/p4-traffic.h
+    model/p4-workload.h
   LIBRARIES_TO_LINK
     ${libp4sim}
     ${libinternet}
