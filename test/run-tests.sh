@@ -1,6 +1,7 @@
 #!/bin/bash
-# Runs the test suite p4sim-tools and every example scenario, whose checks (key
-# expect) decide whether it passes, and prints a summary. Run it from anywhere
+# Runs the test suite p4sim-tools, every example scenario, whose checks (key
+# expect) decide whether it passes, and every example sweep, each of whose runs
+# must run and pass its checks, and prints a summary. Run it from anywhere
 # after ./ns3 build, in the ns-3 that has p4sim-tools in contrib/; the examples
 # need PyYAML. It exits with 1 if anything fails.
 #
@@ -84,6 +85,23 @@ for file in "$examples"/*.yaml; do
         skip "example $name (needs the queue traces of a newer P4sim)"
     else
         fail "example $name (exit status $status${checks:+, $checks})"
+        show "$log"
+    fi
+done
+
+# The example sweeps: the tool exits with 0 when each run ran and its checks hold
+for file in "$PWD/$tools/examples/sweeps"/*.yaml; do
+    [ -e "$file" ] || continue
+    name=$(basename "$file" .yaml)
+    log=$out/sweep-$name.log
+    status=0
+    python3 "$tools/python/p4sim_scenario.py" sweep --no-build --out "$out/sweep-$name" "$file" \
+        > "$log" 2>&1 < /dev/null || status=$?
+    runs=$(sed -n 's/^.*sweep\.csv: //p' "$log")
+    if [ $status -eq 0 ]; then
+        pass "sweep $name ($runs)"
+    else
+        fail "sweep $name (exit status $status${runs:+, $runs})"
         show "$log"
     fi
 done

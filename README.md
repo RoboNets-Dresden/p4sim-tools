@@ -1,6 +1,6 @@
 # p4sim-tools
 
-Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3: run a whole experiment from one scenario file, generate topologies with their routes, send custom-header and tunnelled traffic, and run data-center workloads with their flow completion times.
+Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3: run a whole experiment from one scenario file, generate topologies with their routes, send custom-header and tunnelled traffic, run data-center workloads with their flow completion times, and sweep a scenario over values of its parameters.
 
 This repository is at an early stage. Its first milestone is "one file, one P4 experiment":
 
@@ -12,7 +12,8 @@ This repository is at an early stage. Its first milestone is "one file, one P4 e
 The second milestone is data-center experiments. Done so far:
 
 - [x] workloads of TCP flows with the web search and data mining sizes, the flow completion time and slowdown of each flow, DCTCP and other TCP settings, ECN marking in the reference router, and percentiles in `expect` ([doc/scenario.md](doc/scenario.md#workloads));
-- [x] telemetry: the packets and bytes at each port of the switches, and counters and registers of their P4 programs, every interval ([doc/scenario.md](doc/scenario.md#samples)); in-band network telemetry (INT-MD) in the reference router, with a collector that writes each switch of each report ([doc/scenario.md](doc/scenario.md#int)).
+- [x] telemetry: the packets and bytes at each port of the switches, and counters and registers of their P4 programs, every interval ([doc/scenario.md](doc/scenario.md#samples)); in-band network telemetry (INT-MD) in the reference router, with a collector that writes each switch of each report ([doc/scenario.md](doc/scenario.md#int));
+- [x] sweeps: one command runs a scenario with each combination of values, several at a time, and writes a table with the values and a summary of the results of each run ([doc/sweep.md](doc/sweep.md)).
 
 ## A scenario
 
@@ -76,7 +77,7 @@ routing: ecmp
 
 ## Examples
 
-Each example checks what it shows with `expect`.
+Each example checks what it shows with `expect`; each run of an example sweep checks its own.
 
 | Scenario | What it shows |
 |---|---|
@@ -90,6 +91,10 @@ Each example checks what it shows with `expect`.
 | [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
 | [dctcp-web-search.yaml](examples/scenarios/dctcp-web-search.yaml) | the web search workload at half load over a leaf-spine network, with DCTCP and ECN marking: the flow completion time and slowdown of each flow |
 | [int-leaf-spine.yaml](examples/scenarios/int-leaf-spine.yaml) | two tenants congest a link of a leaf-spine network; INT shows which spine and port |
+
+| Sweep | What it shows |
+|---|---|
+| [dctcp-cubic.yaml](examples/sweeps/dctcp-cubic.yaml) | the web search workload with DCTCP and with Cubic, at two loads and with two runs of the random numbers each: 8 runs, 4 at a time, and the slowdown and lost packets of each in `sweep.csv` |
 
 ## Install
 
@@ -109,7 +114,7 @@ It needs P4sim on ns-3.39 to 3.49, and JsonCpp, which P4sim needs too. `output.q
 
 ```
 ./test.py -s p4sim-tools                                  # the runner, in ns-3
-contrib/p4sim-tools/test/run-tests.sh                     # the runner and the examples with their checks
+contrib/p4sim-tools/test/run-tests.sh                     # the runner, the examples and sweeps with their checks
 python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python tool
 ```
 
@@ -127,10 +132,10 @@ docker run --rm -v "$PWD:/src:ro" <image of P4sim> bash /src/test/ci.sh
 |---|---|
 | `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams; `P4FlowSender`, `P4FlowReceiver` and `P4FlowSizeCdf`: the flows of the workloads |
 | `runner/` | the ns-3 program `p4sim-scenario` |
-| `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios |
+| `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios, and sweeps of them |
 | `schema/` | the JSON Schema of the scenario format |
 | `p4/` | `ipv4-router`, the P4 program of `routing`, and its BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
-| `examples/scenarios/` | example scenarios |
+| `examples/scenarios/`, `examples/sweeps/` | example scenarios and sweeps |
 | `cdf/` | the distributions of flow sizes for `workloads`, from [datacenter/empirical-traffic-gen](https://github.com/datacenter/empirical-traffic-gen) (Apache-2.0) |
 | `doc/` | documentation |
 | `test/` | the tests of the module; `run-tests.sh`: the tests and the examples; `ci.sh`: the tests in P4sim's Docker image |
