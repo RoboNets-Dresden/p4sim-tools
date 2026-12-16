@@ -1,0 +1,21 @@
+# Web search: the sizes of the flows of the web search cluster in the DCTCP
+# paper (Alizadeh et al., "Data Center TCP (DCTCP)", SIGCOMM 2010, figure 4),
+# as pFabric and later work use them. Mean: about 1.7 MB.
+#
+# Source: https://github.com/datacenter/empirical-traffic-gen, file DCTCP_CDF
+# at commit b006be5d5451b7bebb4032357fb98dfb41a9c591, under the Apache License,
+# Version 2.0. Changed: these comment lines added; the points are as there.
+#
+# bytes  probability (doc/scenario.md#workloads)
+0     0
+10000 0.15
+20000 0.2
+30000 0.3
+50000 0.4
+80000 0.53
+200000 0.6
+1e+06 0.7
+2e+06 0.8
+5e+06 0.9
+1e+07 0.97
+3e+07 1

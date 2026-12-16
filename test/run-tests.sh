@@ -8,7 +8,9 @@
 # skipped with an older one. In an ns-3 of Unison configured with --enable-mtp,
 # each example that passed runs again with 2 threads, without its checks: its
 # apps.csv, streams.csv and queues.csv must have the rows of the run without
-# threads (doc/scenario.md, parallel).
+# threads, and fct.csv the same flows, bytes and finished flows; its times may
+# differ, as TCP flows often meet at a queue at the same time (doc/scenario.md,
+# parallel).
 #
 #   contrib/p4sim-tools/test/run-tests.sh [--keep=DIR]
 #
@@ -85,6 +87,12 @@ for file in "$examples"/*.yaml; do
     fi
 done
 
+# The rows of fct.csv without their times: end_ns only says whether the flow
+# finished; fct_ns and slowdown are left out
+untimed() {
+    awk -F, -v OFS=, '{ $7 = ($7 == "" ? "" : "end"); $8 = ""; $10 = ""; print }' "$1"
+}
+
 # With Unison: each example again with 2 threads, which must give the same rows
 if [ -n "$mtp_enabled" ]; then
     for name in "${ran[@]}"; do
@@ -108,19 +116,24 @@ EOF
         fi
         compared=()
         differ=()
-        for csv in apps.csv streams.csv queues.csv; do
+        note=
+        for csv in apps.csv streams.csv queues.csv fct.csv; do
             serial=$out/$name/$csv
             threads=$out/$name-threads/$csv
             [ -f "$serial" ] || continue
             # Events at the same time may come in another order (doc/scenario.md)
             if cmp -s "$serial" "$threads" || cmp -s <(sort "$serial") <(sort "$threads"); then
                 compared+=("$csv")
+            elif [ $csv = fct.csv ] && cmp -s <(untimed "$serial") <(untimed "$threads"); then
+                # A segment and an ACK that reach a queue in the same nanosecond, say
+                compared+=("fct.csv flows")
+                note="; other end times: events at the same time"
             else
                 differ+=("$csv")
             fi
         done
         if [ ${#differ[@]} -eq 0 ]; then
-            pass "example $name with 2 threads (${compared[*]} as without threads)"
+            pass "example $name with 2 threads (${compared[*]} as without threads$note)"
         else
             fail "example $name with 2 threads (${differ[*]} differ from the run without threads)"
         fi

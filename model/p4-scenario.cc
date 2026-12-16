@@ -20,6 +20,7 @@
 #include "ns3/packet-socket-helper.h"
 #include "ns3/switched-ethernet-channel.h"
 #include "ns3/switched-ethernet-helper.h"
+#include "ns3/traffic-control-helper.h"
 
 // P4sim's version header came with the queue traces of the switches
 #if __has_include("ns3/p4sim-version.h")
@@ -354,7 +355,64 @@ const std::map<std::string, std::string> RESULT_COLUMNS{
      "delay_mean_ns,delay_min_ns,delay_max_ns,jitter_mean_ns,first_tx_ns,last_rx_ns"},
     {"queues",
      "time_ns,switch,event,port,queue,bytes,queue_depth,port_backlog,sojourn_ns,packet,copy"},
+    {"fct", "flow,workload,from,to,size_bytes,start_ns,end_ns,fct_ns,ideal_ns,slowdown,rx_bytes"},
 };
+
+/// The results files that expect checks, for the messages
+const std::string RESULT_FILES = "apps, flows, streams, queues or fct";
+
+/// The congestion controls of key tcp and their ns-3 types
+const std::vector<std::pair<std::string, std::string>> CONGESTION_CONTROLS = {
+    {"newreno", "ns3::TcpNewReno"},
+    {"cubic", "ns3::TcpCubic"},
+    {"dctcp", "ns3::TcpDctcp"},
+    {"bbr", "ns3::TcpBbr"},
+};
+
+/// The first random stream of the workloads: workload n draws from streams 2^20 + 4n to 2^20 + 4n +
+/// 2
+constexpr int64_t WORKLOAD_STREAMS = int64_t(1) << 20;
+
+/// The default TCP port of the receivers of workload n: 7000 + n
+constexpr uint32_t WORKLOAD_PORT = 7000;
+
+/// \return the default of attribute \p name of \p tid now, Config::SetDefault included
+Ptr<const AttributeValue>
+CurrentDefault(TypeId tid, const std::string& name)
+{
+    TypeId::AttributeInformation info;
+    if (!tid.LookupAttributeByName(name, &info))
+    {
+        Fail("", "internal error: " + tid.GetName() + " has no attribute " + Quote(name));
+    }
+    return info.initialValue;
+}
+
+/// \return the value of percentile \p p (0 to 100) of \p values, by nearest rank; sorts them
+double
+Percentile(std::vector<double>& values, double p)
+{
+    std::sort(values.begin(), values.end());
+    auto rank = int64_t(std::ceil(p / 100 * values.size()));
+    return values[std::clamp<int64_t>(rank - 1, 0, values.size() - 1)];
+}
+
+/// \return \p time in the largest unit of s, ms, us and ns that holds it whole, such as 200ms
+std::string
+ShortTime(Time time)
+{
+    const int64_t ns = time.GetNanoSeconds();
+    for (const auto& [unit, size] : std::vector<std::pair<std::string, int64_t>>{{"s", 1000000000},
+                                                                                 {"ms", 1000000},
+                                                                                 {"us", 1000}})
+    {
+        if (ns % size == 0)
+        {
+            return std::to_string(ns / size) + unit;
+        }
+    }
+    return std::to_string(ns) + "ns";
+}
 
 /// \return the cells of a line of a results file; no cell has a comma
 std::vector<std::string>
@@ -1012,7 +1070,10 @@ Cell(int64_t value)
 
 P4Scenario::P4Scenario() = default;
 
-P4Scenario::~P4Scenario() = default;
+P4Scenario::~P4Scenario()
+{
+    RestoreDefaults();
+}
 
 void
 P4Scenario::Load(const std::string& path, const std::string& baseDir)
@@ -1058,27 +1119,11 @@ P4Scenario::LoadString(const std::string& json, const std::string& baseDir)
 void
 P4Scenario::Parse(const Json::Value& root)
 {
-    Fields top(root,
-               "",
-               {"version",
-                "name",
-                "description",
-                "seed",
-                "run",
-                "stop",
-                "static_arp",
-                "requires",
-                "link_defaults",
-                "topology",
-                "routing",
-                "switches",
-                "hosts",
-                "links",
-                "applications",
-                "streams",
-                "parallel",
-                "output",
-                "expect"});
+    Fields top(root, "", {"version", "name",       "description", "seed",          "run",
+                          "stop",    "static_arp", "requires",    "link_defaults", "topology",
+                          "routing", "switches",   "hosts",       "links",         "applications",
+                          "streams", "workloads",  "tcp",         "ecn",           "parallel",
+                          "output",  "expect"});
     const Json::Value& version = top.Get("version");
     if (!version.isIntegral() || !version.isUInt() || version.asUInt() != 0)
     {
@@ -1197,6 +1242,22 @@ P4Scenario::Parse(const Json::Value& root)
              "routing needs static_arp: true, as the program of routing drops ARP (" +
                  ROUTER_PROGRAM + ")");
     }
+    if (top.Has("ecn"))
+    {
+        Fields ecn(top.Get("ecn"), "ecn", {"threshold"});
+        // The depth of a queue in v1model's enq_qdepth has 19 bits
+        m_ecnThreshold = ecn.Uint("threshold", (1 << 19) - 1);
+        if (m_ecnThreshold == 0)
+        {
+            Fail(ecn.Where("threshold"), "must be 1 or more");
+        }
+        if (m_routing.empty())
+        {
+            Fail("ecn",
+                 "the program of routing marks the packets (" + ROUTER_PROGRAM +
+                     "): give routing or a topology");
+        }
+    }
     ParseSwitches(network["switches"]);
     ParseHosts(network["hosts"]);
     ParseLinks(network["links"],
@@ -1209,6 +1270,8 @@ P4Scenario::Parse(const Json::Value& root)
     ParseApplications(top.Has("applications") ? top.Get("applications")
                                               : Json::Value(Json::arrayValue));
     ParseStreams(top.Has("streams") ? top.Get("streams") : Json::Value(Json::arrayValue));
+    ParseTcp(top.Has("tcp") ? top.Get("tcp") : Json::Value(Json::objectValue));
+    ParseWorkloads(top.Has("workloads") ? top.Get("workloads") : Json::Value(Json::arrayValue));
     ParseOutput(top.Has("output") ? top.Get("output") : Json::Value(Json::objectValue));
     ParseExpect(top.Has("expect") ? top.Get("expect") : Json::Value(Json::arrayValue));
 }
@@ -2037,13 +2100,13 @@ P4Scenario::ParseExpect(const Json::Value& list)
         }
         if (!item.isMember("in"))
         {
-            Fail(where, "missing key \"in\": apps, flows, streams or queues");
+            Fail(where, "missing key \"in\": " + RESULT_FILES);
         }
         const Json::Value& in = item["in"];
         auto file = in.isString() ? RESULT_COLUMNS.find(in.asString()) : RESULT_COLUMNS.end();
         if (file == RESULT_COLUMNS.end())
         {
-            Fail(Key(where, "in"), "expected apps, flows, streams or queues, got " + Kind(in));
+            Fail(Key(where, "in"), "expected " + RESULT_FILES + ", got " + Kind(in));
         }
         // The file must be written
         if (file->first == "flows" && !m_flows)
@@ -2057,6 +2120,10 @@ P4Scenario::ParseExpect(const Json::Value& list)
         if (file->first == "queues" && !m_queues)
         {
             Fail(Key(where, "in"), "queues.csv is written only with output.queues: true");
+        }
+        if (file->first == "fct" && m_workloads.empty())
+        {
+            Fail(Key(where, "in"), "fct.csv is written only for workloads");
         }
         std::vector<std::string> columns = SplitCsv(file->second);
         auto isColumn = [&columns](const std::string& name) {
@@ -2087,13 +2154,15 @@ P4Scenario::ParseExpect(const Json::Value& list)
                          file->first + ".csv has no column " + Quote(column) + " (" +
                              Join(columns) + ")");
                 }
+                const Json::Value& value = select[column];
                 expect.select.push_back(parseValue(Key(at, column),
                                                    column,
-                                                   select[column],
+                                                   value,
                                                    true,
-                                                   false,
-                                                   "a number or a text"));
-                parts.push_back(column + " = " + expect.select.back().text);
+                                                   true,
+                                                   "a number, a text, or {min, max}"));
+                parts.push_back(column + (value.isObject() ? " " : " = ") +
+                                expect.select.back().text);
             }
             expect.what += " where " + Join(parts);
         }
@@ -2118,12 +2187,64 @@ P4Scenario::ParseExpect(const Json::Value& list)
                      "unknown key " + Quote(key) + ": expected in, where, rows, or a column of " +
                          file->first + ".csv (" + Join(columns) + ")");
             }
-            expect.checks.push_back(parseValue(Key(where, key),
-                                               key,
-                                               item[key],
-                                               true,
-                                               true,
-                                               "a number, a text, or {min, max}"));
+            const Json::Value& value = item[key];
+            const std::string at = Key(where, key);
+            if (!value.isObject())
+            {
+                expect.checks.push_back(
+                    parseValue(at, key, value, true, true, "a number, a text, or {min, max}"));
+                continue;
+            }
+            // A mapping: min and max for each row, and values of the column over the rows
+            static const std::regex PERCENTILE_RE("^p([0-9]+(\\.[0-9]+)?)$");
+            if (value.empty())
+            {
+                Fail(at, "give min, max, mean, median, sum or a percentile such as p99");
+            }
+            Json::Value range(Json::objectValue);
+            for (const auto& name : value.getMemberNames())
+            {
+                std::smatch match;
+                ExpectValue over;
+                if (name == "min" || name == "max")
+                {
+                    range[name] = value[name];
+                    continue;
+                }
+                if (name == "mean" || name == "sum" || name == "median")
+                {
+                    over.percentile = name == "median" ? 50 : 0;
+                }
+                else if (std::regex_match(name, match, PERCENTILE_RE))
+                {
+                    over.percentile = std::stod(match[1].str());
+                    if (over.percentile <= 0 || over.percentile >= 100)
+                    {
+                        Fail(Key(at, name), "a percentile p<N> has N above 0 and below 100");
+                    }
+                }
+                else
+                {
+                    Fail(at,
+                         "unknown key " + Quote(name) +
+                             ": expected min and max for each row, or mean, median, sum or a "
+                             "percentile such as p99 of the column");
+                }
+                ExpectValue parsed = parseValue(Key(at, name),
+                                                key,
+                                                value[name],
+                                                false,
+                                                true,
+                                                "a number, or {min, max}");
+                parsed.aggregate = name;
+                parsed.percentile = over.percentile;
+                expect.checks.push_back(parsed);
+            }
+            if (!range.empty())
+            {
+                expect.checks.push_back(
+                    parseValue(at, key, range, false, true, "a number, or {min, max}"));
+            }
         }
         if (expect.checks.empty())
         {
@@ -2292,11 +2413,18 @@ P4Scenario::ComputeRoutes()
         }
     }
 
+    // Key ecn: the program marks ECN-capable packets from this depth of a queue on
+    std::string ecn;
+    if (m_ecnThreshold > 0)
+    {
+        ecn = "table_set_default ecn_threshold set_ecn_threshold " +
+              std::to_string(m_ecnThreshold) + "\n";
+    }
     for (uint32_t s = 0; s < count; s++)
     {
         m_switches[s].routes = "# The routes of " + m_switches[s].name + " (routing: " + m_routing +
-                               ") for " + ROUTER_PROGRAM + ", made by p4sim-tools\n" + nhops[s] +
-                               routes[s];
+                               ") for " + ROUTER_PROGRAM + ", made by p4sim-tools\n" + ecn +
+                               nhops[s] + routes[s];
     }
 }
 
@@ -2732,6 +2860,333 @@ P4Scenario::ParseStreams(const Json::Value& list)
     m_discards.assign(discards.begin(), discards.end());
 }
 
+void
+P4Scenario::ParseTcp(const Json::Value& tcp)
+{
+    Fields fields(tcp, "tcp", {"congestion", "segment_size", "min_rto", "ecn", "delayed_ack"});
+    if (fields.Has("congestion"))
+    {
+        std::string name = fields.String("congestion");
+        std::vector<std::string> names;
+        for (const auto& [known, type] : CONGESTION_CONTROLS)
+        {
+            names.push_back(known);
+            if (known == name)
+            {
+                m_tcpCongestion = type;
+            }
+        }
+        if (m_tcpCongestion.empty())
+        {
+            std::string last = names.back();
+            names.pop_back();
+            Fail(fields.Where("congestion"),
+                 "expected " + Join(names) + " or " + last + ", got " + Quote(name));
+        }
+    }
+    if (fields.Has("segment_size"))
+    {
+        // 32 bytes of TCP with its timestamps and 20 of IPv4 fill the MTU of the hosts
+        m_tcpSegmentSize = fields.Uint("segment_size", 1448);
+        if (m_tcpSegmentSize == 0)
+        {
+            Fail(fields.Where("segment_size"), "must be 1 or more");
+        }
+    }
+    if (fields.Has("min_rto"))
+    {
+        m_tcpMinRto = fields.Duration("min_rto");
+        if (!m_tcpMinRto.IsStrictlyPositive())
+        {
+            Fail(fields.Where("min_rto"), "must be above 0");
+        }
+    }
+    if (fields.Has("ecn"))
+    {
+        m_tcpEcn = fields.Bool("ecn", false) ? "On" : "Off";
+    }
+    if (fields.Has("delayed_ack"))
+    {
+        const Json::Value& value = fields.Get("delayed_ack");
+        if (value.isBool())
+        {
+            if (value.asBool())
+            {
+                Fail(fields.Where("delayed_ack"), "expected false or a time such as 1ms, got true");
+            }
+            m_tcpAckEach = true;
+        }
+        else
+        {
+            m_tcpDelayedAck = fields.Duration("delayed_ack");
+            if (!m_tcpDelayedAck.IsStrictlyPositive())
+            {
+                Fail(fields.Where("delayed_ack"), "must be above 0");
+            }
+        }
+    }
+    // A receiver of ns-3 holds the ACK of a lone segment until the delayed ACK
+    // times out. A sender with a window of one segment then retransmits it at
+    // each timeout, if that comes first, and stays at one segment. A key left
+    // out keeps the default of ns-3 as it is now.
+    Time minRto =
+        m_tcpMinRto.IsStrictlyPositive()
+            ? m_tcpMinRto
+            : DynamicCast<const TimeValue>(CurrentDefault(TcpSocketBase::GetTypeId(), "MinRto"))
+                  ->Get();
+    Time delayedAck =
+        m_tcpDelayedAck.IsStrictlyPositive()
+            ? m_tcpDelayedAck
+            : DynamicCast<const TimeValue>(CurrentDefault(TcpSocket::GetTypeId(), "DelAckTimeout"))
+                  ->Get();
+    bool ackEach =
+        m_tcpAckEach ||
+        (!fields.Has("delayed_ack") &&
+         DynamicCast<const UintegerValue>(CurrentDefault(TcpSocket::GetTypeId(), "DelAckCount"))
+                 ->Get() <= 1);
+    if (!ackEach && minRto <= delayedAck)
+    {
+        Fail(fields.Where(fields.Has("min_rto") ? "min_rto" : "delayed_ack"),
+             "the shortest retransmission timeout (" + ShortTime(minRto) +
+                 ") must be longer than the delay of an ACK (" + ShortTime(delayedAck) +
+                 "), or a window of one segment waits for a timeout each time: give "
+                 "delayed_ack a shorter time, or false");
+    }
+}
+
+void
+P4Scenario::ParseWorkloads(const Json::Value& list)
+{
+    if (!list.isArray())
+    {
+        Fail("workloads", "expected a list of workloads, got " + Kind(list));
+    }
+    for (Json::ArrayIndex i = 0; i < list.size(); i++)
+    {
+        Fields fields(list[i],
+                      Item("workloads", i),
+                      {"name",
+                       "hosts",
+                       "cdf",
+                       "size",
+                       "load",
+                       "pattern",
+                       "to",
+                       "port",
+                       "flows",
+                       "start",
+                       "stop"});
+        Workload workload;
+        workload.name = fields.String("name", "workload" + std::to_string(i + 1));
+        if (!std::regex_match(workload.name, NAME_RE))
+        {
+            Fail(fields.Where("name"),
+                 "expected a letter, then letters, digits, _, . or -, got " + Quote(workload.name));
+        }
+        for (const auto& other : m_workloads)
+        {
+            if (other.name == workload.name)
+            {
+                Fail(fields.Where("name"), "another workload has the name " + Quote(workload.name));
+            }
+        }
+
+        // The hosts: all, or those it names
+        if (fields.Has("hosts"))
+        {
+            const Json::Value& hosts = fields.Get("hosts");
+            if (!hosts.isArray())
+            {
+                Fail(fields.Where("hosts"), "expected a list of hosts, got " + Kind(hosts));
+            }
+            for (Json::ArrayIndex k = 0; k < hosts.size(); k++)
+            {
+                std::string where = Item(fields.Where("hosts"), k);
+                if (!hosts[k].isString())
+                {
+                    Fail(where, "expected the name of a host, got " + Kind(hosts[k]));
+                }
+                std::string name = hosts[k].asString();
+                int host = FindHost(name);
+                if (host < 0)
+                {
+                    Fail(where,
+                         FindSwitch(name) >= 0 ? name + " is a switch; flows run between hosts"
+                                               : "no host named " + Quote(name));
+                }
+                if (std::find(workload.hosts.begin(), workload.hosts.end(), host) !=
+                    workload.hosts.end())
+                {
+                    Fail(where, name + " is in the list already");
+                }
+                workload.hosts.push_back(host);
+            }
+        }
+        else
+        {
+            for (uint32_t h = 0; h < m_hosts.size(); h++)
+            {
+                workload.hosts.push_back(h);
+            }
+        }
+        if (workload.hosts.size() < 2)
+        {
+            Fail(fields.Has("hosts") ? fields.Where("hosts") : fields.Where(),
+                 "a workload needs two hosts or more");
+        }
+
+        // The sizes of the flows: a CDF, or one size
+        if (fields.Has("cdf") == fields.Has("size"))
+        {
+            Fail(fields.Where(), "give cdf or size, one of them");
+        }
+        if (fields.Has("size"))
+        {
+            uint64_t size = fields.Uint("size", UINT64_MAX);
+            if (size < P4FlowSender::HEADER_SIZE)
+            {
+                Fail(fields.Where("size"),
+                     "must be " + std::to_string(P4FlowSender::HEADER_SIZE) +
+                         " or more: each flow starts with a header of that many bytes");
+            }
+            workload.sizes = P4FlowSizeCdf::Fixed(size);
+        }
+        else
+        {
+            // A name is one of the files in cdf/ of p4sim-tools; else a path
+            std::string cdf = fields.String("cdf");
+            std::string path;
+            if (std::regex_match(cdf, NAME_RE) && cdf.find('.') == std::string::npos)
+            {
+                namespace fs = std::filesystem;
+                std::vector<std::string> names;
+                std::error_code error;
+                fs::path folder = fs::path(GetToolsDir()) / "cdf";
+                for (const auto& entry : fs::directory_iterator(folder, error))
+                {
+                    if (entry.path().extension() == ".txt")
+                    {
+                        names.push_back(entry.path().stem().string());
+                    }
+                }
+                std::sort(names.begin(), names.end());
+                if (std::find(names.begin(), names.end(), cdf) == names.end())
+                {
+                    Fail(fields.Where("cdf"),
+                         "no distribution named " + Quote(cdf) + " (" +
+                             (names.empty() ? std::string("none in ") + folder.string()
+                                            : Join(names)) +
+                             "); a file has a path, such as ./" + cdf + ".txt");
+                }
+                path = (folder / (cdf + ".txt")).string();
+            }
+            else
+            {
+                path = ResolvePath(fields.Where("cdf"), cdf);
+            }
+            std::ifstream in(path);
+            std::ostringstream text;
+            text << in.rdbuf();
+            try
+            {
+                workload.sizes = P4FlowSizeCdf::Parse(text.str());
+            }
+            catch (const std::invalid_argument& error)
+            {
+                Fail(fields.Where("cdf"), path + ", " + error.what());
+            }
+        }
+
+        const Json::Value& load = fields.Get("load");
+        if (!load.isNumeric() || load.asDouble() <= 0 || load.asDouble() > 1)
+        {
+            Fail(fields.Where("load"),
+                 "expected a number above 0 and at most 1, the share of the links of the hosts, "
+                 "got " +
+                     (load.isNumeric() ? NumberText(load.asDouble()) : Kind(load)));
+        }
+        workload.load = load.asDouble();
+
+        workload.pattern = fields.String("pattern", "random");
+        if (workload.pattern != "random" && workload.pattern != "permutation" &&
+            workload.pattern != "incast")
+        {
+            Fail(fields.Where("pattern"),
+                 "expected random, permutation or incast, got " + Quote(workload.pattern));
+        }
+        if (workload.pattern == "incast")
+        {
+            std::string to = fields.String("to");
+            workload.to = FindHost(to);
+            if (std::find(workload.hosts.begin(), workload.hosts.end(), workload.to) ==
+                workload.hosts.end())
+            {
+                Fail(fields.Where("to"),
+                     workload.to < 0 ? "no host named " + Quote(to)
+                                     : to + " is not one of the hosts of the workload");
+            }
+        }
+        else if (fields.Has("to"))
+        {
+            Fail(fields.Where("to"), "only incast sends all flows to one host");
+        }
+
+        workload.port = fields.Uint("port", 65535, WORKLOAD_PORT + i);
+        if (workload.port == 0)
+        {
+            Fail(fields.Where("port"), "must be 1 to 65535");
+        }
+        for (uint32_t w = 0; w < m_workloads.size(); w++)
+        {
+            if (m_workloads[w].port == workload.port)
+            {
+                Fail(fields.Has("port") ? fields.Where("port") : fields.Where(),
+                     Item("workloads", w) + " has TCP port " + std::to_string(workload.port) +
+                         "; give each workload a port of its own");
+            }
+        }
+        for (uint32_t a = 0; a < m_apps.size(); a++)
+        {
+            const Application& app = m_apps[a];
+            if (app.protocol == "tcp" && app.to.empty() && app.port == workload.port &&
+                std::find(workload.hosts.begin(), workload.hosts.end(), FindHost(app.host)) !=
+                    workload.hosts.end())
+            {
+                Fail(fields.Has("port") ? fields.Where("port") : fields.Where(),
+                     Item("applications", a) + " listens on TCP port " +
+                         std::to_string(workload.port) + " of " + app.host +
+                         "; give the workload another port");
+            }
+        }
+
+        if (fields.Has("flows"))
+        {
+            workload.flows = fields.Uint("flows", UINT64_MAX);
+            if (workload.flows == 0)
+            {
+                Fail(fields.Where("flows"), "must be 1 or more");
+            }
+        }
+        workload.start = fields.Has("start") ? fields.Duration("start") : Time(0);
+        workload.stop = fields.Has("stop") ? fields.Duration("stop") : m_stop;
+        if (workload.start >= m_stop)
+        {
+            Fail(fields.Where("start"),
+                 "the simulation stops before, at " + Seconds17(m_stop) + "s");
+        }
+        if (workload.stop <= workload.start)
+        {
+            Fail(fields.Where("stop"), "the workload stops before it starts");
+        }
+        if (workload.stop > m_stop)
+        {
+            Fail(fields.Where("stop"),
+                 "the simulation stops before, at " + Seconds17(m_stop) + "s");
+        }
+        m_workloads.push_back(workload);
+    }
+}
+
 std::string
 P4Scenario::ResolvePath(const std::string& where, const std::string& path) const
 {
@@ -2815,8 +3270,10 @@ P4Scenario::Build()
     BuildNodes();
     BuildLinks();
     BuildAddresses();
+    BuildTcp();
     BuildApplications();
     BuildStreams();
+    BuildWorkloads();
     BuildOutputs();
 }
 
@@ -2944,6 +3401,9 @@ P4Scenario::BuildAddresses()
             Ipv4InterfaceAddress(Ipv4Address(host.ip.c_str()), Ipv4Mask(mask.c_str())));
         ipv4->SetMetric(interface, 1);
         ipv4->SetUp(interface);
+        // The queue disc that Ipv4AddressHelper gives a device: packets wait in it
+        // while the queue of the device is full, instead of being dropped there
+        TrafficControlHelper::Default(1).Install(host.device);
         if (!host.gateway.empty())
         {
             routing.GetStaticRouting(ipv4)->SetDefaultRoute(Ipv4Address(host.gateway.c_str()),
@@ -3119,6 +3579,321 @@ P4Scenario::BuildStreams()
 }
 
 void
+P4Scenario::BuildTcp()
+{
+    // Key tcp sets defaults of ns-3's TCP for this run; Run() and the
+    // destructor put back what they were, so that the next scenario in the same
+    // program, or the rest of it, starts from them again
+    auto set = [this](TypeId tid, const std::string& name, const AttributeValue& value) {
+        const std::string path = tid.GetName() + "::" + name;
+        m_savedDefaults.emplace_back(path, CurrentDefault(tid, name)->Copy());
+        Config::SetDefault(path, value);
+    };
+    if (m_tcpSegmentSize > 0)
+    {
+        set(TcpSocket::GetTypeId(), "SegmentSize", UintegerValue(m_tcpSegmentSize));
+    }
+    if (m_tcpMinRto.IsStrictlyPositive())
+    {
+        set(TcpSocketBase::GetTypeId(), "MinRto", TimeValue(m_tcpMinRto));
+    }
+    if (!m_tcpEcn.empty())
+    {
+        set(TcpSocketBase::GetTypeId(), "UseEcn", StringValue(m_tcpEcn));
+    }
+    if (m_tcpDelayedAck.IsStrictlyPositive())
+    {
+        set(TcpSocket::GetTypeId(), "DelAckTimeout", TimeValue(m_tcpDelayedAck));
+    }
+    if (m_tcpAckEach)
+    {
+        set(TcpSocket::GetTypeId(), "DelAckCount", UintegerValue(1));
+    }
+    if (!m_tcpCongestion.empty())
+    {
+        for (const auto& host : m_hosts)
+        {
+            host.node->GetObject<TcpL4Protocol>()->SetAttribute(
+                "SocketType",
+                TypeIdValue(TypeId::LookupByName(m_tcpCongestion)));
+        }
+    }
+}
+
+P4Scenario::Path
+P4Scenario::HostPath(uint32_t from, uint32_t to) const
+{
+    // The switches are nodes 0 to S-1, the hosts S to S+H-1. Dijkstra by the
+    // number of links, then by the delay
+    const uint32_t switches = m_switches.size();
+    const uint32_t nodes = switches + m_hosts.size();
+    auto node = [this, switches](const std::string& name) {
+        int sw = FindSwitch(name);
+        return sw >= 0 ? uint32_t(sw) : switches + FindHost(name);
+    };
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> next(nodes); // (node, link)
+    for (uint32_t l = 0; l < m_links.size(); l++)
+    {
+        uint32_t a = node(m_links[l].from);
+        uint32_t b = node(m_links[l].to);
+        next[a].emplace_back(b, l);
+        next[b].emplace_back(a, l);
+    }
+    using Cost = std::pair<uint64_t, int64_t>; // links, delay in ns
+    std::vector<Cost> cost(nodes, {UINT64_MAX, 0});
+    std::vector<int64_t> via(nodes, -1); // the link that reaches a node
+    std::set<std::pair<Cost, uint32_t>> open;
+    cost[switches + from] = {0, 0};
+    open.insert({cost[switches + from], switches + from});
+    while (!open.empty())
+    {
+        auto [c, n] = *open.begin();
+        open.erase(open.begin());
+        // A host forwards nothing: only the sender starts a path
+        if (n >= switches && n != switches + from)
+        {
+            continue;
+        }
+        for (const auto& [m, l] : next[n])
+        {
+            Cost reach{c.first + 1, c.second + Time(m_links[l].delay).GetNanoSeconds()};
+            if (reach < cost[m])
+            {
+                open.erase({cost[m], m});
+                cost[m] = reach;
+                via[m] = l;
+                open.insert({reach, m});
+            }
+        }
+    }
+    Path path;
+    for (uint32_t n = switches + to; n != switches + from;)
+    {
+        if (via[n] < 0)
+        {
+            Fail("workloads", "no path from " + m_hosts[from].name + " to " + m_hosts[to].name);
+        }
+        const Link& link = m_links[via[n]];
+        path.links.insert(path.links.begin(), via[n]);
+        n = node(link.from) == n ? node(link.to) : node(link.from);
+        if (n < switches)
+        {
+            path.switches.insert(path.switches.begin(), n);
+        }
+    }
+    return path;
+}
+
+int64_t
+P4Scenario::IdealFlowTime(const Path& path, uint64_t bytes) const
+{
+    // The segments of TCP and the bytes around them: TCP (with its timestamps),
+    // IPv4 and Ethernet; on a link with Ethernet framing also the preamble, the
+    // FCS, the padding to 64 bytes and the gap after the frame
+    const uint32_t mss =
+        DynamicCast<const UintegerValue>(CurrentDefault(TcpSocket::GetTypeId(), "SegmentSize"))
+            ->Get();
+    const bool timestamps =
+        DynamicCast<const BooleanValue>(CurrentDefault(TcpSocketBase::GetTypeId(), "Timestamp"))
+            ->Get();
+    const uint32_t headers = (timestamps ? 32 : 20) + 20 + 14;
+    auto wire = [this, headers](uint32_t link, uint64_t payload) {
+        uint64_t frame = payload + headers;
+        return m_links[link].framing == "Ethernet" ? std::max<uint64_t>(frame, 60) + 24 : frame;
+    };
+    auto seconds = [this](uint32_t link, uint64_t wireBytes) {
+        return wireBytes * 8.0 / DataRate(m_links[link].rate).GetBitRate() * 1e9;
+    };
+
+    // The delays of the links and the pipelines of the switches, one way
+    double oneWay = 0;
+    for (uint32_t link : path.links)
+    {
+        oneWay += Time(m_links[link].delay).GetNanoSeconds();
+    }
+    for (uint32_t sw : path.switches)
+    {
+        TimeValue pipeline;
+        if (m_switches[sw].device &&
+            m_switches[sw].device->GetAttributeFailSafe("PipelineDelay", pipeline))
+        {
+            oneWay += pipeline.Get().GetNanoSeconds();
+        }
+    }
+    // SYN and SYN-ACK, then the data: its first packet crosses every link, the
+    // others follow at the pace of the slowest link
+    uint64_t first = std::min<uint64_t>(bytes, mss);
+    double time = 3 * oneWay;
+    uint32_t slowest = path.links.front();
+    for (uint32_t link : path.links)
+    {
+        time += seconds(link, wire(link, first));
+        if (seconds(link, wire(link, mss)) > seconds(slowest, wire(slowest, mss)))
+        {
+            slowest = link;
+        }
+    }
+    uint64_t rest = bytes - first;
+    uint64_t full = rest / mss;
+    time += full * seconds(slowest, wire(slowest, mss));
+    if (rest % mss > 0)
+    {
+        time += seconds(slowest, wire(slowest, rest % mss));
+    }
+    return std::llround(time);
+}
+
+void
+P4Scenario::BuildWorkloads()
+{
+    if (m_workloads.empty())
+    {
+        return;
+    }
+    std::vector<WorkloadFlow> flows;
+    for (uint32_t w = 0; w < m_workloads.size(); w++)
+    {
+        const Workload& workload = m_workloads[w];
+        // Its random numbers depend only on seed, run and its place in the list
+        Ptr<UniformRandomVariable> sizes = CreateObject<UniformRandomVariable>();
+        Ptr<ExponentialRandomVariable> gaps = CreateObject<ExponentialRandomVariable>();
+        Ptr<UniformRandomVariable> peers = CreateObject<UniformRandomVariable>();
+        sizes->SetStream(WORKLOAD_STREAMS + 4 * w);
+        gaps->SetStream(WORKLOAD_STREAMS + 4 * w + 1);
+        peers->SetStream(WORKLOAD_STREAMS + 4 * w + 2);
+        const double mean = workload.sizes.Mean();
+        const uint32_t n = workload.hosts.size();
+        const int64_t stop = workload.stop.GetNanoSeconds();
+
+        // Who sends to whom: a sender of random flows, a sender with its peer
+        // (permutation), or all hosts at once to one (incast, one "sender")
+        std::vector<uint32_t> senders;
+        std::vector<uint32_t> peer(n);
+        if (workload.pattern == "incast")
+        {
+            senders.push_back(workload.to);
+        }
+        else
+        {
+            senders = workload.hosts;
+        }
+        if (workload.pattern == "permutation")
+        {
+            // Sattolo's shuffle: one cycle through all hosts, so none sends to itself
+            for (uint32_t k = 0; k < n; k++)
+            {
+                peer[k] = k;
+            }
+            for (uint32_t k = n - 1; k > 0; k--)
+            {
+                std::swap(peer[k], peer[peers->GetInteger(0, k - 1)]);
+            }
+        }
+        // The mean time between two flows of a sender, in ns, for the load of
+        // its link (incast: of the link of the host they all go to)
+        auto gap = [&](uint32_t host) {
+            double bits = DataRate(m_links[m_hosts[host].link].rate).GetBitRate();
+            double perSecond = workload.load * bits / (8 * mean);
+            if (workload.pattern == "incast")
+            {
+                perSecond /= n - 1;
+            }
+            return std::llround(gaps->GetValue(1e9 / perSecond, 0));
+        };
+        auto size = [&]() {
+            return std::max<uint64_t>(P4FlowSender::HEADER_SIZE,
+                                      workload.sizes.Sample(sizes->GetValue(0, 1)));
+        };
+
+        // Poisson arrivals at each sender, taken in the order of time
+        std::vector<int64_t> next(senders.size());
+        for (uint32_t s = 0; s < senders.size(); s++)
+        {
+            next[s] = workload.start.GetNanoSeconds() + gap(senders[s]);
+        }
+        uint64_t count = 0;
+        while (workload.flows == 0 || count < workload.flows)
+        {
+            uint32_t s = std::min_element(next.begin(), next.end()) - next.begin();
+            if (next[s] >= stop)
+            {
+                break;
+            }
+            auto add = [&](uint32_t from, uint32_t to) {
+                if (workload.flows == 0 || count < workload.flows)
+                {
+                    flows.push_back({w, from, to, size(), NanoSeconds(next[s]), 0});
+                    count++;
+                }
+            };
+            if (workload.pattern == "incast")
+            {
+                for (uint32_t host : workload.hosts)
+                {
+                    if (int64_t(host) != workload.to)
+                    {
+                        add(host, workload.to);
+                    }
+                }
+            }
+            else if (workload.pattern == "permutation")
+            {
+                add(senders[s], workload.hosts[peer[s]]);
+            }
+            else
+            {
+                uint32_t other = peers->GetInteger(0, n - 2);
+                add(senders[s], workload.hosts[other < s ? other : other + 1]);
+            }
+            next[s] += gap(senders[s]);
+        }
+    }
+    // All flows in the order they start; a stable sort keeps the workloads in order
+    std::stable_sort(flows.begin(), flows.end(), [](const auto& a, const auto& b) {
+        return a.start < b.start;
+    });
+
+    // The applications: a sender on each host that sends, a receiver for each
+    // host and port that gets flows
+    std::map<std::pair<uint32_t, uint32_t>, Path> paths;
+    std::map<uint32_t, Ptr<P4FlowSender>> senders;
+    std::map<std::pair<uint32_t, uint16_t>, Ptr<P4FlowReceiver>> receivers;
+    auto install = [this](Ptr<ns3::Application> app, uint32_t host) {
+        m_hosts[host].node->AddApplication(app);
+        app->SetStartTime(Time(0));
+        app->SetStopTime(m_stop);
+    };
+    for (uint32_t i = 0; i < flows.size(); i++)
+    {
+        WorkloadFlow& flow = flows[i];
+        auto known = paths.find({flow.from, flow.to});
+        if (known == paths.end())
+        {
+            known =
+                paths.emplace(std::pair{flow.from, flow.to}, HostPath(flow.from, flow.to)).first;
+        }
+        flow.idealNs = IdealFlowTime(known->second, flow.size);
+        uint16_t port = m_workloads[flow.workload].port;
+        Ptr<P4FlowSender>& sender = senders[flow.from];
+        if (!sender)
+        {
+            sender = CreateObject<P4FlowSender>();
+            install(sender, flow.from);
+        }
+        sender->AddFlow({i, Ipv4Address(m_hosts[flow.to].ip.c_str()), port, flow.size, flow.start});
+        Ptr<P4FlowReceiver>& receiver = receivers[{flow.to, port}];
+        if (!receiver)
+        {
+            receiver = CreateObject<P4FlowReceiver>();
+            receiver->SetPort(port);
+            install(receiver, flow.to);
+            m_flowReceivers.push_back(receiver);
+        }
+    }
+    m_workloadFlows = flows;
+}
+
+void
 P4Scenario::BuildOutputs()
 {
     namespace fs = std::filesystem;
@@ -3192,9 +3967,22 @@ P4Scenario::Run()
     catch (...)
     {
         Simulator::Destroy();
+        RestoreDefaults();
         throw;
     }
     Simulator::Destroy();
+    RestoreDefaults();
+}
+
+void
+P4Scenario::RestoreDefaults()
+{
+    // Backwards, so that a default set twice gets its first value
+    for (auto it = m_savedDefaults.rbegin(); it != m_savedDefaults.rend(); ++it)
+    {
+        Config::SetDefault(it->first, *it->second);
+    }
+    m_savedDefaults.clear();
 }
 
 void
@@ -3313,6 +4101,43 @@ P4Scenario::WriteResults()
                     << cell(result.lastRx >= 0, result.lastRx) << "\n";
         }
         WriteFile("streams.csv", streams.str());
+    }
+
+    if (!m_workloads.empty())
+    {
+        m_workloadResults.assign(m_workloadFlows.size(), WorkloadFlowResult());
+        for (const auto& receiver : m_flowReceivers)
+        {
+            for (const auto& [id, received] : receiver->GetReceived())
+            {
+                if (id < m_workloadResults.size())
+                {
+                    m_workloadResults[id] = {received.bytes, received.endNs};
+                }
+            }
+        }
+        std::ostringstream fct;
+        fct << RESULT_COLUMNS.at("fct") << "\n";
+        for (uint32_t i = 0; i < m_workloadFlows.size(); i++)
+        {
+            const WorkloadFlow& flow = m_workloadFlows[i];
+            const WorkloadFlowResult& result = m_workloadResults[i];
+            const int64_t start = flow.start.GetNanoSeconds();
+            fct << i << "," << m_workloads[flow.workload].name << "," << m_hosts[flow.from].name
+                << "," << m_hosts[flow.to].name << "," << flow.size << "," << start << ",";
+            if (result.endNs >= 0)
+            {
+                fct << result.endNs << "," << result.endNs - start << "," << flow.idealNs << ","
+                    << std::fixed << std::setprecision(3)
+                    << double(result.endNs - start) / flow.idealNs << std::defaultfloat;
+            }
+            else
+            {
+                fct << ",," << flow.idealNs << ",";
+            }
+            fct << "," << result.rxBytes << "\n";
+        }
+        WriteFile("fct.csv", fct.str());
     }
 
     if (m_flowLog)
@@ -3439,6 +4264,7 @@ P4Scenario::CheckResults()
         };
 
         std::vector<Miss> misses(expect.checks.size());
+        std::vector<std::vector<double>> numbers(expect.checks.size()); // for mean, p99, ...
         uint64_t rows = 0;
         uint64_t row = 0;
         while (std::getline(in, line))
@@ -3462,6 +4288,14 @@ P4Scenario::CheckResults()
             {
                 const ExpectValue& check = expect.checks[c];
                 std::string cell = check.column.empty() ? "" : cellOf(check.column);
+                if (!check.aggregate.empty())
+                {
+                    if (std::optional<double> number = CellNumber(cell))
+                    {
+                        numbers[c].push_back(*number);
+                    }
+                    continue;
+                }
                 if (!check.column.empty() && !matches(check, cell) && misses[c].count++ == 0)
                 {
                     // A row of queues.csv by its line, the others by their first column
@@ -3491,6 +4325,38 @@ P4Scenario::CheckResults()
                 if (std::find(reasons.begin(), reasons.end(), none) == reasons.end())
                 {
                     reasons.push_back(none);
+                }
+            }
+            else if (!check.aggregate.empty())
+            {
+                // Over the rows with a number in the column
+                std::vector<double>& values = numbers[c];
+                if (values.empty())
+                {
+                    reasons.push_back(check.column + " has no numbers for its " + check.aggregate);
+                    continue;
+                }
+                double value = 0;
+                if (check.aggregate == "mean" || check.aggregate == "sum")
+                {
+                    for (double number : values)
+                    {
+                        value += number;
+                    }
+                    value /= check.aggregate == "mean" ? values.size() : 1;
+                }
+                else
+                {
+                    value = Percentile(values, check.percentile);
+                }
+                if ((check.hasMin && value < check.min) || (check.hasMax && value > check.max))
+                {
+                    std::ostringstream shown; // six digits are enough for a message
+                    shown << std::setprecision(6) << value;
+                    reasons.push_back(check.column + " " + check.aggregate + " is " + shown.str() +
+                                      " over " + std::to_string(values.size()) +
+                                      (values.size() == 1 ? " row" : " rows") + ", expected " +
+                                      check.text);
                 }
             }
             else if (miss.count > 0)
@@ -3585,6 +4451,24 @@ const std::vector<P4Scenario::StreamResult>&
 P4Scenario::GetStreamResults() const
 {
     return m_streamResults;
+}
+
+const std::vector<P4Scenario::Workload>&
+P4Scenario::GetWorkloads() const
+{
+    return m_workloads;
+}
+
+const std::vector<P4Scenario::WorkloadFlow>&
+P4Scenario::GetWorkloadFlows() const
+{
+    return m_workloadFlows;
+}
+
+const std::vector<P4Scenario::WorkloadFlowResult>&
+P4Scenario::GetWorkloadFlowResults() const
+{
+    return m_workloadResults;
 }
 
 const std::vector<P4Scenario::ExpectResult>&

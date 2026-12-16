@@ -15,12 +15,15 @@
  * path. It rewrites the MAC addresses, decrements the TTL and keeps the rest
  * of the packet, the IPv4 identification included. Other packets are dropped:
  * the hosts of a scenario know the MAC addresses of their gateways
- * (static_arp).
+ * (static_arp). With a threshold (key ecn), it marks an ECN-capable packet
+ * with CE when the queue of its port holds that many packets or more as the
+ * packet enters it.
  *
  * The runner fills its tables:
  *   table_add ipv4_lpm forward <prefix> => <source MAC> <destination MAC> <port>
  *   table_add ipv4_lpm ecmp_select <prefix> => <group> <members>
  *   table_add ecmp_nhop forward <group> <member> => <source MAC> <destination MAC> <port>
+ *   table_set_default ecn_threshold set_ecn_threshold <packets>
  *
  * Compiled with p4c-bm2-ss --arch v1model -o ipv4-router.json ipv4-router.p4
  */
@@ -45,7 +48,8 @@ header ethernet_h {
 header ipv4_h {
     bit<4> version;
     bit<4> ihl;
-    bit<8> diffserv;
+    bit<6> dscp;
+    bit<2> ecn;
     bit<16> totalLen;
     bit<16> identification;
     bit<3> flags;
@@ -74,6 +78,7 @@ struct metadata_t {
     bit<16> dstPort;
     bit<16> ecmpGroup;  // the group that ipv4_lpm picked
     bit<16> ecmpMember; // the member of the group, by the hash of the flow
+    bit<19> ecnThreshold; // mark ECN from this depth of the queue on; 0 for never
 }
 
 parser RouterParser(packet_in packet,
@@ -176,7 +181,27 @@ control RouterIngress(inout headers_t hdr,
 control RouterEgress(inout headers_t hdr,
                      inout metadata_t meta,
                      inout standard_metadata_t standard_metadata) {
-    apply { }
+    action set_ecn_threshold(bit<19> threshold) {
+        meta.ecnThreshold = threshold;
+    }
+
+    table ecn_threshold {
+        actions = {
+            set_ecn_threshold;
+            NoAction;
+        }
+        default_action = NoAction();
+    }
+
+    apply {
+        ecn_threshold.apply();
+        // ECT(0) or ECT(1) becomes CE (RFC 3168)
+        if (hdr.ipv4.isValid() && meta.ecnThreshold != 0 &&
+            (hdr.ipv4.ecn == 1 || hdr.ipv4.ecn == 2) &&
+            standard_metadata.enq_qdepth >= meta.ecnThreshold) {
+            hdr.ipv4.ecn = 3;
+        }
+    }
 }
 
 control RouterComputeChecksum(inout headers_t hdr, inout metadata_t meta) {
@@ -185,7 +210,8 @@ control RouterComputeChecksum(inout headers_t hdr, inout metadata_t meta) {
             hdr.ipv4.isValid(),
             { hdr.ipv4.version,
               hdr.ipv4.ihl,
-              hdr.ipv4.diffserv,
+              hdr.ipv4.dscp,
+              hdr.ipv4.ecn,
               hdr.ipv4.totalLen,
               hdr.ipv4.identification,
               hdr.ipv4.flags,
