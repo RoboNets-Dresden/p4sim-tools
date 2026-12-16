@@ -1,6 +1,6 @@
 # p4sim-tools
 
-Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3: run a whole experiment from one scenario file, generate topologies with their routes, and send custom-header and tunnelled traffic.
+Tools for [P4sim](https://github.com/RoboNets-Dresden/p4sim) experiments in ns-3: run a whole experiment from one scenario file, generate topologies with their routes, send custom-header and tunnelled traffic, and run data-center workloads with their flow completion times.
 
 This repository is at an early stage. Its first milestone is "one file, one P4 experiment":
 
@@ -8,6 +8,10 @@ This repository is at an early stage. Its first milestone is "one file, one P4 e
 - [x] topologies (line, star, leaf-spine, fat tree) with IPv4 routes, ECMP or single paths, for a reference P4 router ([doc/scenario.md](doc/scenario.md#topology));
 - [x] a traffic generator for Ethernet, VLAN, IPv4, UDP, VXLAN and custom headers, with fixed, incrementing and random fields, constant and Poisson rates, and loss, reordering and delay per stream ([doc/scenario.md](doc/scenario.md#streams));
 - [x] example scenarios that check their own results ([doc/scenario.md](doc/scenario.md#expect)), tested in CI on ns-3.39, ns-3.49 and Unison 3.39.
+
+The second milestone is data-center experiments. Done so far:
+
+- [x] workloads of TCP flows with the web search and data mining sizes, the flow completion time and slowdown of each flow, DCTCP and other TCP settings, ECN marking in the reference router, and percentiles in `expect` ([doc/scenario.md](doc/scenario.md#workloads)).
 
 ## A scenario
 
@@ -83,6 +87,7 @@ Each example checks what it shows with `expect`.
 | [vxlan-leaf-spine.yaml](examples/scenarios/vxlan-leaf-spine.yaml) | VXLAN between the hosts of a leaf-spine network: loss and delay of each tenant's stream |
 | [custom-headers.yaml](examples/scenarios/custom-headers.yaml) | a VLAN tag and headers of your own through `hello.p4`, at a constant rate and as Poisson traffic |
 | [basic-tunnel.yaml](examples/scenarios/basic-tunnel.yaml) | P4sim's `basic_tunnel.p4`: a header of its own that the parser reads is forwarded by its fields, one it does not read is not |
+| [dctcp-web-search.yaml](examples/scenarios/dctcp-web-search.yaml) | the web search workload at half load over a leaf-spine network, with DCTCP and ECN marking: the flow completion time and slowdown of each flow |
 
 ## Install
 
@@ -118,12 +123,13 @@ docker run --rm -v "$PWD:/src:ro" <image of P4sim> bash /src/test/ci.sh
 
 | Folder | Contents |
 |---|---|
-| `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams |
+| `model/` | `P4Scenario`: reads, builds and runs a scenario; `P4TrafficSender` and `P4TrafficReceiver`: the streams; `P4FlowSender`, `P4FlowReceiver` and `P4FlowSizeCdf`: the flows of the workloads |
 | `runner/` | the ns-3 program `p4sim-scenario` |
 | `python/` | `p4sim_scenario.py`: checks, converts and runs YAML scenarios |
 | `schema/` | the JSON Schema of the scenario format |
 | `p4/` | `ipv4-router`, the P4 program of `routing`, and its BMv2 JSON (`p4c-bm2-ss --arch v1model`) |
 | `examples/scenarios/` | example scenarios |
+| `cdf/` | the distributions of flow sizes for `workloads`, from [datacenter/empirical-traffic-gen](https://github.com/datacenter/empirical-traffic-gen) (Apache-2.0) |
 | `doc/` | documentation |
 | `test/` | the tests of the module; `run-tests.sh`: the tests and the examples; `ci.sh`: the tests in P4sim's Docker image |
 
