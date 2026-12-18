@@ -36,9 +36,9 @@ on:
     - cron: '41 4 * * 1'
 
 env:
-  # The P4sim that p4sim-tools is tested with: main after PR #183 (the queue
-  # traces of the switches and the version header)
-  P4SIM_REF: f23c2f91aa0d1b718b21f9019876d0771aa6d111
+  # The P4sim that p4sim-tools is tested with: release 3.0.0, the first with the
+  # queue traces of the switches and the version header
+  P4SIM_REF: v3.0.0
 
 # A new push to a pull request cancels the run of the push before. Runs on main,
 # weekly and by hand each have their own group and are never cancelled.
