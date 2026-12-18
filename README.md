@@ -48,7 +48,7 @@ output:
 
 ```
 $ python3 contrib/p4sim-tools/python/p4sim_scenario.py run --no-build my.yaml
-scenario hello: 1 switches, 3 hosts, 3 links, 2 applications, 3 s (P4sim 2.4.0+dev)
+scenario hello: 1 switches, 3 hosts, 3 links, 2 applications, 3 s (P4sim 3.0.0)
 P4 switch 1 thrift port: 9090
 
   #  application                       sent  received      lost
@@ -103,7 +103,7 @@ Each example checks what it shows with `expect`; each run of an example sweep ch
 
 ## Install
 
-p4sim-tools is an ns-3 module, like P4sim. There is no release yet: use the `main` branch. The scenario format is at `version: 0`, and may still change.
+p4sim-tools is an ns-3 module, like P4sim. Release [0.1.0](https://github.com/RoboNets-Dresden/p4sim-tools/releases/tag/v0.1.0) is the first, tested with P4sim 3.0.0; `main` holds the changes after it. The scenario format is at `version: 0`, and may still change.
 
 ### In a Docker image of P4sim
 
@@ -132,7 +132,7 @@ pip install pyyaml jsonschema                         # for YAML files
 ### Requirements
 
 - P4sim on ns-3.39 to ns-3.49, and JsonCpp, which P4sim needs too.
-- `output.queues` and `output.queue_depth` need a P4sim with the queue traces of the switches, on P4sim's `main` since [PR #183](https://github.com/RoboNets-Dresden/p4sim/pull/183); the runner tells when the P4sim is older.
+- `output.queues` and `output.queue_depth` need P4sim 3.0.0 or later, the first release with the queue traces of the switches; the runner tells when the P4sim is older.
 - `parallel.threads` needs an ns-3 of Unison configured with `--enable-mtp`.
 - Python 3 with PyYAML for YAML files, and jsonschema to check them against the schema.
 
@@ -155,7 +155,7 @@ python3 -m unittest discover -s contrib/p4sim-tools/python/tests   # the Python 
 
 With Unison's `--enable-mtp`, `run-tests.sh` also runs each example with 2 threads and compares the results with those of the run without threads.
 
-CI ([.github/workflows/ns3.yml](.github/workflows/ns3.yml)) builds P4sim's Docker image with ns-3.39, ns-3.49 and Unison 3.39, at the commit of P4sim in `P4SIM_REF`, and runs [test/ci.sh](test/ci.sh) in it: the build of p4sim-tools without warnings, then `run-tests.sh`. The same runs on your machine in an image of P4sim's Dockerfile:
+CI ([.github/workflows/ns3.yml](.github/workflows/ns3.yml)) builds P4sim's Docker image with ns-3.39, ns-3.49 and Unison 3.39, at the P4sim in `P4SIM_REF` (release 3.0.0), and runs [test/ci.sh](test/ci.sh) in it: the build of p4sim-tools without warnings, then `run-tests.sh`. The same runs on your machine in an image of P4sim's Dockerfile:
 
 ```
 docker run --rm -v "$PWD:/src:ro" <image of P4sim> bash /src/test/ci.sh

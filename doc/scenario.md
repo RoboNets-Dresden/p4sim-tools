@@ -88,7 +88,7 @@ From C++, `P4Scenario` (`model/p4-scenario.h`) does the same: `Load()`, `Build()
 | `stop` | required | when the simulation stops |
 | `seed`, `run` | | the seed and run of ns-3's random numbers (default: 1 and 1) |
 | `static_arp` | | each host knows the MAC addresses of the hosts in its network and of its gateway, so the P4 programs need not handle ARP, as in the p4lang tutorials (default: `true`) |
-| `requires` | | `{p4sim: "2.4"}`: the oldest P4sim that runs the scenario; needs P4sim's version header (`ns3/p4sim-version.h`) |
+| `requires` | | `{p4sim: "3.0"}`: the oldest P4sim that runs the scenario; needs P4sim's version header (`ns3/p4sim-version.h`) |
 | `switches` | required without `topology` | the switches, at least one |
 | `hosts` | required without `topology` | the hosts, at least one |
 | `link_defaults` | | `rate`, `delay` and `framing` of the links that do not set them |
